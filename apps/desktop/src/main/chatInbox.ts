@@ -1,0 +1,290 @@
+import { REALTIME_SUBSCRIBE_STATES, type RealtimeChannel } from "@supabase/supabase-js";
+import { app } from "electron";
+import { randomUUID } from "node:crypto";
+import type { TeammateRequest, ThreadHead } from "../shared/types";
+import { currentAccount, ok, profileMessages, teammateMessages } from "./account";
+import { agentSource, type InboxRow } from "./cloudRows";
+import { afterProjectCutoff, availableWorktree, hostedHere, sharedTasks, why, type Session } from "./cloudSync";
+import { appWindow, emit, type Handlers } from "./ipc";
+import { store } from "./data";
+import { oneAtATime } from "./layout";
+import { notifyWaiting } from "./notify";
+import { sharedChat, teamRecipient } from "./teamChats";
+import { deliverTeammateMessage } from "./threads";
+
+// One inbox per device, across teams. Realtime is a wake-up signal. Read the actual requests as
+// the signed-in account, including after reconnect or sleep. The selected team is only a view.
+type Host = Session & { device: string };
+type Pending = { row: InboxRow; request: TeammateRequest };
+type Decision = "auto" | "accept" | "decline" | "deliver";
+let host: Host | null = null;
+let channel: RealtimeChannel | undefined;
+let waiting: Pending[] = [];
+let refreshing = false;
+let dirty = false;
+const inOrder = oneAtATime();
+
+export const teammateRequests = () => waiting.map((p) => p.request);
+
+function show(items: Pending[]): void {
+  const before = waiting;
+  waiting = items;
+  if (JSON.stringify(items) !== JSON.stringify(before)) return;
+  emit("state:changed");
+  const fresh = items.find((p) => !before.some(({ row }) => row.id === p.row.id))?.request;
+  if (fresh) notifyWaiting(appWindow(), { requestId: fresh.id }, fresh.chatTitle,
+    fresh.viaChat ? `${fresh.senderName} sent a message via another chat` : `${fresh.senderName} sent a chat request`);
+}
+
+export function followInbox(session: Session | null): void {
+  host = null;
+  show([]);
+  if (channel) void channel.unsubscribe();
+  channel = undefined;
+  if (!session?.device) return;
+  const device = session.device;
+  const s = { ...session, device };
+  host = s;
+  channel = s.client.channel(`chat-inbox:${device}`)
+    .on("postgres_changes", { event: "*", schema: "public", table: "chat_inbox", filter: `device_id=eq.${device}` }, refreshInbox)
+    .on("postgres_changes", { event: "UPDATE", schema: "public", table: "chat_inbox", filter: `sender_id=eq.${s.me.id}` }, ({ new: row }) => {
+      if (host === s && row.via_chat && typeof row.id === "string") emit("cloud:receipt-changed", s.me.id, row.id);
+    })
+    .subscribe((status) => {
+      if (status !== REALTIME_SUBSCRIBE_STATES.SUBSCRIBED || host !== s) return;
+      refreshInbox();
+      emit("cloud:receipt-changed", s.me.id, null);
+    });
+  refreshInbox();
+}
+
+// A burst of events while delivering, or while reading a snapshot, needs just one more read.
+export function refreshInbox(): void {
+  if (!host) return;
+  dirty = true;
+  if (refreshing) return;
+  refreshing = true;
+  void inOrder(async () => {
+    dirty = false;
+    if (host) await readInbox(host);
+  }).catch((err: unknown) => console.error("Couldn’t check chat requests:", why(err))).finally(() => {
+    refreshing = false;
+    if (dirty) refreshInbox();
+  });
+}
+
+function matches(thread: ThreadHead, row: InboxRow, s: Host): boolean {
+  if (host !== s || thread.archivedAt || thread.id !== row.chat_id || row.device_id !== s.device || row.owner_id !== s.me.id) return false;
+  if (thread.unassigned || !hostedHere(s, thread)) return false;
+  if (thread.teamId && thread.teamId !== row.org_id) return false;
+  if (thread.id === row.task_id && thread.visibility !== "shared") return false;
+  return (thread.conversationId ?? thread.id) === row.conversation_id;
+}
+
+/** Resolve the same local managers and agents the host publishes. Reuse the check inside the serialized write. */
+function target(tasks: Awaited<ReturnType<typeof sharedTasks>>, row: InboxRow, s: Host) {
+  const task = tasks.find(({ root }) => root.id === row.task_id && root.teamId === row.org_id);
+  if (!task || task.root.unassigned || !hostedHere(s, task.root)) return;
+  const valid = (thread: ThreadHead) => {
+    if (!matches(thread, row, s)) return false;
+    if (!row.via_chat) return true;
+    if (thread.projectId !== task.project.id || thread.readOnly || thread.reviewFor) return false;
+    return afterProjectCutoff(task, row.org_id, thread) && availableWorktree(thread.worktreePath ? thread : task.root, task.layout);
+  };
+  const chat = [task.root, ...task.agents].find(valid);
+  return chat && { chat, valid };
+}
+
+async function respond(s: Host, row: InboxRow, decision: Decision): Promise<void> {
+  if (s !== host) throw new Error("Your account changed.");
+  const response = await s.client.rpc("respond_chat_message", { request_id: row.id, device: s.device, decision });
+  if (response.error?.code === "22023") throw new Error("This message is no longer pending.");
+  ok(response);
+}
+
+/** An accepted row survives a crash. The local write checks the same id in messages and queued steers. */
+async function deliver(s: Host, item: Pending, decision: "auto" | "accept"): Promise<void> {
+  const { row, request } = item;
+  await respond(s, row, decision);
+  const [tasks, account] = await Promise.all([store.threads().then(sharedTasks), currentAccount()]);
+  const destination = target(tasks, row, s);
+  if (account?.id !== s.me.id || !destination) throw new Error("This chat is no longer shared on this device.");
+  await deliverTeammateMessage({
+    threadId: row.chat_id,
+    text: row.text,
+    inboxId: row.id,
+    sender: { id: row.sender_id, name: request.senderName },
+    ...agentSource(row),
+    valid: destination.valid,
+  });
+  await respond(s, row, "deliver");
+}
+
+async function incoming(s: Host): Promise<InboxRow[]> {
+  const rows: InboxRow[] = [];
+  for (;;) {
+    const page = ok(await s.client.from("chat_inbox").select("*").eq("device_id", s.device).in("status", ["pending", "accepted"])
+      .order("created_at").order("id").range(rows.length, rows.length + 999));
+    rows.push(...page);
+    if (page.length > 1000 || s !== host) return rows;
+  }
+}
+
+async function readInbox(s: Host): Promise<void> {
+  const rows = await incoming(s);
+  if (host !== s) return;
+  if (!rows.length) return show([]);
+  const tasks = await store.threads().then(sharedTasks);
+  const names = new Map<string, Map<string, string>>();
+  const next: Pending[] = [];
+  for (const row of rows) {
+    const destination = target(tasks, row, s);
+    if (!destination || (row.sender_id === s.me.id && !row.via_chat)) continue;
+    const { chat } = destination;
+    if (!names.has(row.org_id)) {
+      const members = ok(await s.client.rpc("org_members_of", { org: row.org_id }));
+      names.set(row.org_id, new Map(members.map((person) => [person.user_id, person.display_name || (person.user_id === s.me.id ? s.me.name : "Teammate")])));
+    }
+    const senderName = names.get(row.org_id)?.get(row.sender_id);
+    if (!senderName || host !== s) continue;
+    const request: TeammateRequest = {
+      id: row.id, chatId: chat.id, chatTitle: chat.title, teamId: row.org_id, senderName, text: row.text,
+      ...agentSource(row),
+    };
+    const item = { row, request };
+    if (await needsReview(s, item)) next.push(item);
+  }
+  if (s === host) show(next);
+}
+
+async function needsReview(s: Host, item: Pending): Promise<boolean> {
+  const accepted = item.row.status === "accepted";
+  // The server permits auto for our own chats even on Ask. A stale route mustn't prompt us to accept our own message.
+  const teammate = !accepted && item.row.sender_id !== s.me.id;
+  if (teammate && !item.row.auto_send) return true;
+  // replyTo asks the window to start streaming. Wait for a window on Macs with the last window closed.
+  const window = appWindow();
+  if (!window || window.webContents.isLoadingMainFrame()) return false;
+  try {
+    await deliver(s, item, accepted ? "accept" : "auto");
+  } catch (err) {
+    // Switching back to Ask also protects messages sent when immediate delivery was on.
+    if (teammate || err instanceof Error && "code" in err && err.code === "42501") return true;
+    console.error("Couldn’t deliver a teammate message:", why(err));
+  }
+  return false;
+}
+
+function messageBody(text: string) {
+  const body = text.trim();
+  if (!body || body.length > 16000) throw new Error("Send a message of up to 16,000 characters.");
+  return body;
+}
+
+/** Recheck visibility after approval. Share no local title or private identifier, even if cloud sync is behind. */
+async function sharedSource(s: Host, teamId: string, source: ThreadHead) {
+  const tasks = await store.threads().then(sharedTasks);
+  for (const task of tasks) {
+    if ((task.root.teamId ?? s.current) !== teamId || !hostedHere(s, task.root)) continue;
+    const chat = [task.root, ...task.agents].find((t) => t.id === source.id);
+    if (!chat || chat.conversationId !== source.conversationId || (chat.teamId && chat.teamId !== teamId)) continue;
+    if (hostedHere(s, chat) && afterProjectCutoff(task, teamId, chat)) {
+      return { source_chat: chat.id, source_conversation: chat.conversationId ?? chat.id };
+    }
+  }
+  return null;
+}
+
+/**
+ * `held`: whether the user must allow it whatever their setting (a chat that can't message unasked: agent/messageChat.ts
+ * senderFor), read just before it's asked or sent.
+ */
+type Sending = { source: ThreadHead; signal: AbortSignal; held?: () => Promise<boolean> };
+
+/** The recipient’s inbox applies the same rules to a teammate and their AI. */
+export async function sendRemoteChat(
+  id: string, message: string, approve: (recipient: { id: string; title: string; by: string }) => Promise<boolean>,
+  sending: Sending,
+): Promise<{ id: string; title: string; status: "sent" | "queued" | "requested" | "declined"; by?: string; inboxId?: string }> {
+  const { signal } = sending;
+  signal.throwIfAborted();
+  const s = host;
+  if (!s) throw new Error("Connect to your team to message a chat on another computer.");
+  const body = messageBody(message);
+  const recipient = await teamRecipient(s, id);
+  const { id: chat, title, by, route } = recipient;
+  // Read the sender’s current choice for each teammate send. If it isn't available, ask.
+  const own = route.expected_owner === s.me.id;
+  const permission = own ? "immediate" : await profileMessages(s.client, s.me.id, "outgoing_agent_messages").catch(() => "ask");
+  const ask = permission !== "immediate" || (await sending.held?.()) === true;
+  signal.throwIfAborted();
+  if (s !== host) throw new Error("Your account changed.");
+  if (ask && !(await approve({ id: chat, title, by }))) return { id: chat, title, by, status: "declined" };
+
+  const inboxId = await sendApproved(s, recipient, body, sending);
+  return own ? { id: chat, title, status: "queued" } : { id: chat, title, by, status: "requested", inboxId };
+}
+
+async function sendApproved(s: Host, { id: chat, teamId, route }: Awaited<ReturnType<typeof teamRecipient>>, body: string, { source, signal }: Sending) {
+  const origin = await sharedSource(s, teamId, source);
+  // Supabase's client is shared between sign-ins. Pin the checked session to this request so even a
+  // sign-in racing the client's asynchronous fetch cannot send the approved text under another account.
+  const { session } = (await s.client.auth.getSession()).data;
+  signal.throwIfAborted();
+  if (s !== host || session?.user.id !== s.me.id) throw new Error("Your account changed.");
+  const args = { chat, body, request_id: randomUUID(), ...route };
+  const send = (from: typeof origin) => s.client.rpc("send_chat_message", { ...args, ...from })
+    .setHeader("Authorization", `Bearer ${session.access_token}`);
+  let response = await send(origin);
+  // Only a missing overload is safe to retry on an older server. Keep the same request and pinned route.
+  if (origin && response.error?.code === "PGRST202" && s === host) {
+    signal.throwIfAborted();
+    response = await send(null);
+  }
+  if (response.error?.code === "PGRST202") throw new Error("This server doesn’t support sending messages from another chat yet.");
+  return ok(response);
+}
+
+export function registerInbox(need: () => Session) {
+  app.on("browser-window-created", (_event, window) => window.webContents.on("did-finish-load", refreshInbox));
+  app.on("browser-window-focus", refreshInbox);
+  // Recover even if a socket silently missed an event. The checks can exercise this without a socket.
+  setInterval(refreshInbox, (process.argv.includes("--mock-ai") && Number(process.env.VOID_INBOX_EVERY_MS)) || 30_000);
+  return {
+    sharedChat,
+    // A sender can have chats on several teams. Read only their own receipts, never a teammate's shared declines.
+    messageReceipts: async (userId, ids) => {
+      const s = host;
+      if (!s || userId !== s.me.id || !ids.length || ids.length > 100) return [];
+      const rows = ok(await s.client.from("chat_inbox").select("id, chat_id, status")
+        .eq("sender_id", userId).eq("via_chat", true).in("id", ids));
+      return s === host ? rows : [];
+    },
+    getTeammateMessages: (direction) => teammateMessages(direction),
+    setTeammateMessages: async (value, direction = "incoming") => {
+      if (!["ask", "immediate"].includes(value)) throw new Error("Unknown chat message setting.");
+      const saved = await teammateMessages(direction, value);
+      if (direction === "incoming") refreshInbox();
+      return saved;
+    },
+    sendTeammateMessage: async (chatId, text, requestId) => {
+      const body = messageBody(text);
+      return ok(await need().client.rpc("send_chat_message", { chat: chatId, body, request_id: requestId }));
+    },
+    revokeTeammateMessage: async (id) => {
+      ok(await need().client.rpc("revoke_chat_message", { request_id: id }));
+    },
+    respondTeammateMessage: (id, accept) => inOrder(async () => {
+      const s = host;
+      const item = waiting.find(({ row }) => row.id === id);
+      if (!s || !item) throw new Error("This request is no longer available.");
+      try {
+        if (accept) await deliver(s, item, "accept");
+        else await respond(s, item.row, "decline");
+        if (s !== host) show(waiting.filter((p) => p !== item));
+      } finally {
+        refreshInbox();
+      }
+    }),
+  } satisfies Partial<Handlers>;
+}

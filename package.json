@@ -1,0 +1,31 @@
+{
+  "name": "void",
+  "private": true,
+  "description": "Void, a desktop app for chats with coding agents, each in its own git worktree; its copy-on-write worktree core, and websites.",
+  "packageManager": "pnpm@9.12.3",
+  "engines": {
+    "node": ">=20.19"
+  },
+  "scripts": {
+    "dev": "pnpm --filter @void/website dev",
+    "site": "pnpm --filter @void/site dev",
+    "desktop": "pnpm --filter @void/desktop start",
+    "build": "pnpm -r build",
+    "typecheck": "pnpm -r typecheck",
+    "test": "pnpm -r test"
+  },
+  "pnpm": {
+    "supportedArchitectures": {
+      "os": ["current"],
+      "cpu": ["x64", "arm64"]
+    },
+    "onlyBuiltDependencies": [
+      "electron",
+      "node-pty"
+    ],
+    "overrides": {
+      "seti-icons>svgo": "-",
+      "seti-icons>@types/svgo": "-"
+    }
+  }
+}

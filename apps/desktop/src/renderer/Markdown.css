@@ -1,0 +1,211 @@
+.markdown {
+  font-size: var(--text-lg);
+  line-height: var(--leading-lg);
+  overflow-wrap: anywhere;
+  cursor: auto;
+  user-select: text;
+}
+
+.markdown > :first-child {
+  margin-top: 0;
+}
+
+.markdown > :last-child {
+  margin-bottom: 0;
+}
+
+/* A code block's room is its box's (.code-block), not its pre's: one last in a reply has none under it, as a paragraph. */
+.markdown p,
+.markdown ul,
+.markdown ol,
+.markdown :where(.code-block),
+.markdown blockquote,
+.markdown table {
+  margin: 0 0 12px;
+}
+
+.markdown h1,
+.markdown h2,
+.markdown h3,
+.markdown h4 {
+  margin: 20px 0 8px;
+  font-size: var(--text-lg);
+  font-weight: var(--weight-bold);
+  line-height: 1.4;
+}
+
+.markdown h1 {
+  font-size: var(--text-2xl);
+}
+
+.markdown h2 {
+  font-size: var(--text-xl);
+}
+
+.markdown ul,
+.markdown ol {
+  padding-left: 22px;
+}
+
+.markdown li + li {
+  margin-top: 4px;
+}
+
+.markdown code {
+  padding: 1px 5px;
+  border-radius: var(--radius-xs);
+  background: var(--bubble);
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+}
+
+/*
+ * A reply's code block (docs/design.md, Code block): on the reply's own background, a line around it, as wide as its
+ * longest line (the reply's at most), its lines wrapped; its words stop short of Copy (and Run in terminal) at its right.
+ */
+.code-block {
+  position: relative;
+  width: fit-content;
+  max-width: 100%;
+}
+
+.markdown pre {
+  margin: 0;
+  padding: 8px 40px 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+  line-height: var(--leading-md);
+  white-space: pre-wrap;
+}
+
+.code-block.runnable pre {
+  padding-right: 68px;
+}
+
+.markdown pre code {
+  padding: 0;
+  background: none;
+}
+
+.markdown blockquote {
+  padding-left: 12px;
+  border-left: 3px solid var(--border);
+  color: var(--muted);
+}
+
+.markdown table {
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
+  border-collapse: collapse;
+}
+
+.markdown th,
+.markdown td {
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  text-align: left;
+}
+
+.markdown th {
+  background: var(--sidebar);
+  font-weight: var(--weight-bold);
+}
+
+.markdown hr {
+  margin: 16px 0;
+  border: 0;
+  border-top: 1px solid var(--border);
+}
+
+/* Run in terminal and Copy, 4 apart, 8 from its right, their middle on its first line's lowercase letters' middle. */
+.code-block-actions {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  display: flex;
+  gap: 4px;
+}
+
+/* Copied: a check in --muted as its icon was, for 1.5s, pointed at or not. */
+.code-block-actions .icon-button.done {
+  color: var(--muted);
+}
+
+/*
+ * A file a reply mentions, and a chat or a preview a reply links: links (.link), in their line. Clicked, the file opens beside
+ * the chat, the chat as its row opens it. A file in `code` looks as any link does; a chat has the sidebar's icon for it (Bot, 12) 4
+ * before its words; a preview, AppWindow, after its agent's chat (Bot, its title, ›) unless it's the chat it's in.
+ */
+.file-link,
+.chat-link {
+  display: inline;
+  text-align: inherit;
+}
+
+/* What opens beside the chat (a file, a site): the arrow cursor; a chat, the hand and an arrow after its words (the user's
+   calls, Dec 22: "links to things that open in the sidebar (files, sites) should have regular cursor", "links to other
+   sessions/agents should be cursor and have link indicator icon simple arrow thing"). */
+.file-link,
+.preview-link {
+  cursor: default;
+}
+
+/* A file in `code` looks as any link does (the user's call, Dec 23: "file links shoud look like blue links no?"): its words in
+   --link, underlined, in the reply's font, without code's box. */
+.file-link > code {
+  padding: 0;
+  border-radius: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+}
+
+.chat-link > svg {
+  margin-right: 4px;
+  vertical-align: -1px;
+}
+
+/* After the words of a link to a chat (docs/design.md, Link): an arrow, in their color, 2 after them. */
+.chat-link > svg.away {
+  margin: 0 0 0 2px;
+}
+
+/* One whose words can be cut short (in a line of the chat's): its words cut, its arrow kept after them. */
+.chat-link.cut {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+  max-width: 100%;
+  vertical-align: bottom;
+}
+
+.chat-link.cut > svg.away {
+  flex: none;
+  vertical-align: 0;
+}
+
+/* In one inline link, match the window icon's size and leave 4px on both sides. */
+.preview-link > .crumb-sep {
+  width: 12px;
+  height: 12px;
+  margin-inline: 4px;
+}
+
+/*
+ * It reads as one link: .link's line (its words' color) drawn under all of it, its icons and chevron too, not the words' own
+ * underline, which stops at each icon. Where .link's sits, 3 under the words' baseline: the box is a line tall, its baseline
+ * about half a line, less 0.36em, over its foot.
+ */
+.chat-link.preview-link {
+  background: linear-gradient(currentColor, currentColor) left 0 bottom calc(0.5lh - 0.36em - 4px) / 100% 1px no-repeat;
+  text-decoration: none;
+}
+
+/* A reply's prose, its own lines (not a list's or a quote's within it), stops short of the column's end by --prose-end, more as
+   the column widens (the user's call, Dec 22: "fluid spacing"); code, tables and boxes keep the whole width. */
+.messages .markdown > :is(p, ul, ol, h1, h2, h3, h4, h5, h6) {
+  padding-inline-end: var(--prose-end);
+}

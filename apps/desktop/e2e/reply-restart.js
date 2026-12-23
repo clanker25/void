@@ -1,0 +1,694 @@
+// Quit a hidden desktop during a reply, then open the same profile and continue from the partial reply: by itself after a
+// quit or an update (main/resumeAfterQuit.ts), with Resume after a crash. What's typed and pasted in the input boxes, not
+// sent, is there again too (main/composerDrafts.ts).
+const assert = require("node:assert/strict");
+const { randomUUID } = require("node:crypto");
+const { once } = require("node:events");
+const fs = require("node:fs");
+const path = require("node:path");
+const { test } = require("node:test");
+const { setTimeout: delay, setImmediate: turn } = require("node:timers/promises");
+const { askedOn, askPage, asking, modelAsked, NotItsModel, onItsModel, replies, resumableOnQuit } = require("../dist/main/replies");
+const { folderless } = require("./lib/folderless");
+const { describe, watch } = require("./lib/frames");
+const { savedChats } = require("./lib/saved");
+const { TMP, shotPrefix } = require("./lib/scratch");
+
+const question = "Review the checkout totals";
+const partial = "I found a rounding error.";
+const latest = " It affects refunds.";
+const continuation = "The refund tests now pass.";
+const resumeButton = '.thread-composer .send[aria-label="Resume"]';
+const resumeWords = "Continue from where you stopped.";
+
+// Hold the stream open in the first process. Only the next process can finish the work. Given to a relaunch (folderless's
+// `setup`), it's there before the window is, and so before the chats the last quit cut off go on.
+function agent(app, hold) {
+  return app.evaluateHandle(({ app, BrowserWindow }, { hold, partial, continuation }) => {
+    BrowserWindow.getAllWindows()[0]?.setSize(1040, 610);
+    const load = process.getBuiltinModule("node:module").createRequire(app.getAppPath() + "/dist/main/main.js");
+    const control = { prompts: [], started: Promise.withResolvers() };
+    load("./cli-agents/codex").codex.run = async (_, turn) => {
+      const say = (delta) => turn.emit({ type: "text", delta });
+      if (turn.ephemeral) return say("Review checkout totals");
+      control.prompts.push(turn.prompt);
+      control.started.resolve();
+      if (!hold || control.prompts.length > 1) return say(continuation);
+      control.say = say;
+      if (hold === "silent") say(partial);
+      await new Promise((resolve) => turn.signal.addEventListener("abort", resolve, { once: true }));
+      // Slow to end its turn once stopped, as a real agent can be: till the test lets it.
+      await control.ending?.promise;
+    };
+    return control;
+  }, { hold, partial, continuation });
+}
+
+/** Till the app's replying in none (or not in `id`): polled, as page.waitForFunction takes an async predicate's promise for a truthy answer. */
+async function untilIdle(page, id) {
+  for (const until = Date.now() + 10000; Date.now() < until; await delay(25)) {
+    const { replying } = await page.evaluate(() => window.api.getState());
+    if (id ? !replying.includes(id) : replying.length !== 0) return;
+  }
+  assert.fail("Still replying");
+}
+
+// The chat as saved once its last reply's finished: the store writes a moment after the page hears it.
+async function finishedOnDisk(saved) {
+  const until = Date.now() + 10000;
+  while (Date.now() < until) {
+    const chat = saved();
+    if (chat.messages.at(-1)?.finished) return chat;
+    await delay(25);
+  }
+  assert.fail("The resumed reply never finished on disk");
+}
+
+async function waitForDraft(file) {
+  const until = Date.now() + 10000;
+  while (Date.now() < until) {
+    const draft = fs.existsSync(file) && JSON.parse(fs.readFileSync(file, "utf8"));
+    if (draft && draft.message?.parts.some((part) => part.type === "text" && part.text === partial)) return draft.message.id;
+    await delay(25);
+  }
+  assert.fail("No partial reply saved during streaming");
+}
+
+// The actual quit path and dialog options, with no native dialog or installer in the hidden test app.
+async function cancelUpdate(app) {
+  return app.evaluate(async ({ app, dialog }) => {
+    const load = process.getBuiltinModule("node:module").createRequire(app.getAppPath() + "/dist/main/main.js");
+    const updates = load("./updates");
+    const ready = new updates.AppUpdates({}, null, () => {});
+    ready.found = { version: "42.0.0", downloaded: true };
+    const asked = Promise.withResolvers();
+    let choice = 0;
+    dialog.showMessageBox = async (_, options) => {
+      asked.resolve(options);
+      return { response: choice };
+    };
+    updates.confirmUpdateOnQuit = () => ready.confirmUpdate();
+    app.quit();
+    const options = await asked.promise;
+    await new Promise((resolve) => setImmediate(resolve));
+    choice = 1;
+    return { options, closing: load("./replies").isClosing() };
+  });
+}
+
+for (const scenario of ["a normal quit", "an update", "a process kill"]) test(`resume an interrupted reply after ${scenario}`, async (t) => {
+  const crash = scenario === "a process kill";
+  const first = await folderless(t);
+  const live = await agent(first.app, true);
+  const input = first.page.locator(".new-chat textarea");
+  await input.fill(question);
+  await first.page.locator('.new-chat button[aria-label="Send"]:enabled').waitFor();
+  await input.press("Enter");
+  await first.page.getByText(partial, { exact: true }).waitFor();
+  const id = await first.page.locator(".thread[data-chat]").getAttribute("data-chat");
+  const draft = path.join(first.data, "reply-drafts", id + ".json");
+  const saved = () => JSON.parse(fs.readFileSync(path.join(first.data, "threads", id + ".json"), "utf8"));
+  const replyId = await waitForDraft(draft);
+  if (crash) {
+    const child = first.app.process();
+    const exited = once(child, "exit");
+    child.kill("SIGKILL");
+    await exited;
+  } else {
+    if (scenario === "an update") {
+      const { options, closing } = await cancelUpdate(first.app);
+      assert.deepEqual(options.buttons, ["Cancel", "Interrupt and Update"]);
+      assert.equal(options.detail, "Your interrupted sessions will resume automatically after the update.");
+      assert.equal(closing, false);
+      assert.ok(await first.page.evaluate(async (id) => (await window.api.getState()).replying.includes(id), id));
+    }
+    // Quit as soon as more text is visible, before waiting for any further scheduled write.
+    await live.evaluate((c, delta) => c.say(delta), latest);
+    await first.page.getByText(partial + latest, { exact: true }).waitFor();
+    await first.app.close();
+  }
+  assert.deepEqual(first.errors, []);
+
+  const { app, page, errors, prepared: next } = await first.relaunch((app) => agent(app, false));
+  await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(1040, 610));
+  const text = crash ? partial : partial + latest;
+  const log = page.locator(".messages:not([hidden])");
+  if (!crash) {
+    // Quit cleanly, it goes on by itself once the window's drawn, as Resume would have it: told to continue, its partial reply
+    // kept, its prompt not sent again.
+    const done = await finishedOnDisk(saved);
+    assert.deepEqual(done.messages.map((m) => [m.role, m.text]), [["user", question], ["assistant", text], ["user", resumeWords], ["assistant", continuation]]);
+    assert.equal(done.messages[1].id, replyId);
+    assert.ok(!done.messages[1].finished);
+    assert.equal(done.messages[2].app, true);
+    assert.equal(done.stopped, undefined);
+    // The resumed reply's own draft goes a moment after the chat's saved.
+    for (const until = Date.now() + 5000; fs.existsSync(draft) && Date.now() < until;) await delay(25);
+    assert.equal(fs.existsSync(draft), false);
+    assert.equal(fs.existsSync(path.join(first.data, "resume-after-quit.json")), false);
+    const prompts = await next.evaluate((c) => c.prompts);
+    assert.equal(prompts.length, 1);
+    assert.ok(prompts[0].includes(text));
+    await page.locator(".kanban .task-row").click();
+    await log.getByText(continuation, { exact: true }).waitFor();
+    assert.equal(await log.getByText("Interrupted", { exact: true }).count(), 0);
+    assert.equal(await page.locator(resumeButton).count(), 0);
+    assert.equal(await page.locator(".interrupted-icon").count(), 0);
+    assert.deepEqual(errors, []);
+    return;
+  }
+  const recovered = saved();
+  assert.equal(recovered.stopped?.by, "quit");
+  assert.deepEqual(recovered.messages.map((m) => [m.role, m.text]), [["user", question], ["assistant", text]]);
+  assert.equal(recovered.messages[1].id, replyId);
+  assert.ok(!recovered.messages[1].finished);
+  assert.equal(fs.existsSync(draft), false);
+  const row = page.locator(".kanban .task-row");
+  await row.getByRole("img", { name: "Interrupted" }).waitFor();
+  // The hover button has its own status icon. Only the interruption should show in the row itself.
+  assert.equal(await row.locator(".task-state > :is(.activity-dot, .state-icon)").count(), 0);
+  await row.click();
+  const resume = page.locator(resumeButton);
+  const marker = log.getByText("Interrupted", { exact: true });
+  await log.getByText(text, { exact: true }).waitFor();
+  await marker.waitFor();
+  await resume.waitFor();
+  assert.equal(await log.locator(".ran-out .lucide-triangle-alert").count(), 1);
+  assert.equal(await log.getByRole("button", { name: "Resume" }).count(), 0);
+  assert.equal(await resume.locator(".lucide-circle-play").count(), 1);
+  assert.equal(await resume.count(), 1);
+  assert.deepEqual(await next.evaluate((c) => c.prompts), []);
+  const prefix = shotPrefix();
+  if (prefix) for (const mode of ["light", "dark"]) {
+    await page.emulateMedia({ colorScheme: mode });
+    await app.evaluate(({ nativeTheme }, mode) => (nativeTheme.themeSource = mode), mode);
+    await page.screenshot({ path: path.join(TMP, "shots", prefix + "-" + mode + ".png"), scale: "css" });
+  }
+  const hover = await watch(page, () => resume.hover());
+  assert.ok(hover.ok && hover.settled, describe(hover).join("\n"));
+  await resume.click();
+  await log.getByText(continuation, { exact: true }).waitFor();
+  await untilIdle(page, id);
+  await marker.waitFor({ state: "detached" });
+  await page.locator(".interrupted-icon").first().waitFor({ state: "detached" });
+  assert.equal(await resume.count(), 0);
+  assert.equal(await log.getByText(text, { exact: true }).count(), 1);
+  const done = saved();
+  assert.equal(done.stopped, undefined);
+  assert.equal(done.messages.at(-1).finished, true);
+  assert.deepEqual(done.messages.filter((m) => m.role === "assistant").map((m) => m.text), [text, continuation]);
+  const prompts = await next.evaluate((c) => c.prompts);
+  assert.equal(prompts.length, 1);
+  assert.ok(prompts[0].includes(text));
+  assert.deepEqual(errors, []);
+});
+
+for (const how of ["quit", "crash"]) test(`a chat interrupted before its first words goes on ${how === "quit" ? "by itself after a quit" : "with Resume after a crash"}`, async (t) => {
+  const first = await folderless(t);
+  const live = await agent(first.app, "silent");
+  const input = first.page.locator(".new-chat textarea");
+  await input.fill(question);
+  await first.page.locator('.new-chat button[aria-label="Send"]:enabled').waitFor();
+  await input.press("Enter");
+  await live.evaluate((c) => c.started.promise);
+  if (how === "quit") await first.app.close();
+  else {
+    const child = first.app.process();
+    const exited = once(child, "exit");
+    child.kill("SIGKILL");
+    await exited;
+  }
+  const { page, prepared: next } = await first.relaunch((app) => agent(app, false));
+  // Its info and its messages (read per chat: the state lists chats without them).
+  const chat = () => page.evaluate(async () => {
+    const [info] = (await window.api.getState()).threads;
+    return { ...info, ...(await window.api.readChat(info.id)) };
+  });
+  const resume = page.locator(resumeButton);
+  if (how === "crash") {
+    await page.locator(".kanban .task-row").click();
+    await resume.waitFor();
+    const before = await chat();
+    assert.deepEqual(before.messages.map((m) => m.role), ["user"]);
+    await resume.click();
+  }
+  await next.evaluate((c) => c.started.promise);
+  await untilIdle(page);
+  const after = await chat();
+  assert.deepEqual(after.messages.filter((m) => m.role === "user").map((m) => m.text), [question]);
+  assert.equal(after.messages.at(-1).text, continuation);
+  assert.equal(after.stopped, undefined);
+  assert.equal(await resume.count(), 0);
+});
+
+for (const [how, hold] of [["Stop", true], ["Escape", "silent"]]) test(`resume after ${how} with the empty composer`, async (t) => {
+  const { app, page, errors } = await folderless(t);
+  const live = await agent(app, hold);
+  const initial = page.locator(".new-chat textarea");
+  await initial.fill(question);
+  await initial.press("Enter");
+  const sentAt = Date.now();
+  await live.evaluate((c) => c.started.promise);
+  const input = page.locator(".thread-composer textarea");
+  const stop = page.locator('.thread-composer .send[aria-label="Stop"]');
+  const resume = page.locator(resumeButton);
+  const send = page.locator('.thread-composer .send[aria-label="Send"]');
+  await stop.waitFor();
+  await live.evaluate((c) => {
+    c.ending = Promise.withResolvers();
+  });
+  if (how === "Stop") await page.getByText(partial, { exact: true }).waitFor();
+  // Sent more than 5 s before, the chat's one message is stopped, never reset to (the user's call, Dec 23: "the stop button
+  // shouldn't reset it if it's been running for more than 5 seconds").
+  await page.waitForTimeout(Math.max(0, 5300 - (Date.now() - sentAt)));
+  if (how === "Stop") await stop.click();
+  else await input.press("Escape");
+  // Shown stopped from the frame it's pressed, though its agent hasn't ended its turn: Resume there, its message kept, never a
+  // spinner.
+  await resume.waitFor();
+  assert.equal(await page.locator(".messages:not([hidden]) .user-message").count(), 1);
+  assert.equal(await page.locator(".thread-composer .send .spin").count(), 0);
+  assert.equal(await input.inputValue(), "");
+  await live.evaluate((c) => c.ending.resolve());
+  // Saved so too.
+  await page.waitForFunction(async () => (await window.api.getState()).threads[0]?.stopped?.by === "you");
+  assert.equal(await page.locator(".interrupted-icon").count(), 0);
+  // Its info and its messages (read per chat: the state lists chats without them).
+  const chat = () => page.evaluate(async () => {
+    const [info] = (await window.api.getState()).threads;
+    return { ...info, ...(await window.api.readChat(info.id)) };
+  });
+  assert.equal((await chat()).stopped?.by, "you");
+  await input.press("Enter");
+  await input.fill("A different request");
+  await send.waitFor();
+  assert.ok(await send.isEnabled());
+  assert.equal(await resume.count(), 0);
+  await input.fill("");
+  await resume.waitFor();
+  await input.evaluate((box) => {
+    const dataTransfer = new DataTransfer();
+    dataTransfer.items.add(new File(["42"], "totals.txt", { type: "text/plain" }));
+    box.dispatchEvent(new DragEvent("drop", { dataTransfer, bubbles: true, cancelable: true }));
+  });
+  await send.waitFor();
+  assert.ok(await send.isEnabled());
+  await page.locator(".composer-files .file-card").hover();
+  await page.locator(".composer-files .file-card-remove").click();
+  await resume.waitFor();
+  assert.equal(await live.evaluate((c) => c.prompts.length), 1);
+  await resume.click();
+  await page.getByText(continuation, { exact: true }).waitFor();
+  await send.waitFor();
+  assert.equal(await resume.count(), 0);
+  assert.ok(await send.isDisabled());
+  const after = await chat();
+  assert.equal(after.stopped, undefined);
+  assert.equal(after.messages.filter((m) => m.text === question).length, 1);
+  assert.equal(after.messages.filter((m) => m.text === partial).length, hold === "silent" ? 0 : 1);
+  const prompts = await live.evaluate((c) => c.prompts);
+  assert.equal(prompts.length, 2);
+  assert.ok(prompts[1].includes(hold === "silent" ? question : partial));
+  assert.deepEqual(errors, []);
+});
+
+test("Stop shows the chat as it leaves it from the frame it's pressed, however slow its agent is to end its turn; a message sent meanwhile goes at once", async (t) => {
+  const { app, page, errors } = await folderless(t);
+  // Its first turn answered at once; the next, a command that runs till it's stopped, its agent then slow to end its turn
+  // till the test lets it; the third, answered.
+  const live = await app.evaluateHandle(({ app }) => {
+    const load = process.getBuiltinModule("node:module").createRequire(app.getAppPath() + "/dist/main/main.js");
+    const control = { prompts: [], ending: Promise.withResolvers() };
+    load("./cli-agents/codex").codex.run = async (_, turn) => {
+      const say = (delta) => turn.emit({ type: "text", delta });
+      if (turn.ephemeral) return say("Review checkout totals");
+      control.prompts.push(turn.prompt);
+      if (control.prompts.length !== 2) return say(`Answered turn ${control.prompts.length}`);
+      say("Checking shipping");
+      turn.emit({ type: "text-end" });
+      turn.emit({ type: "tool-start", id: "call-1", name: "shell", server: null, input: { command: "sleep 30" } });
+      await new Promise((resolve) => turn.signal.addEventListener("abort", resolve, { once: true }));
+      await control.ending.promise;
+    };
+    return control;
+  });
+  const input = page.locator(".thread-composer textarea");
+  const log = page.locator(".messages:not([hidden])");
+  await page.fill(".new-chat textarea", question);
+  await page.press(".new-chat textarea", "Enter");
+  await log.getByText("Answered turn 1", { exact: true }).waitFor();
+  // A turn of two messages (sent together, before its reply starts), so Stop stops it, never resets to one.
+  const id = await page.locator(".thread").getAttribute("data-chat");
+  await page.evaluate((id) => Promise.all([window.api.sendSteer(id, "Check shipping too", []), window.api.sendSteer(id, "And the fees", [])]), id);
+  // Its activity line on the call (it names it: the user's call, Dec 22).
+  await log.locator(".reply-pending").filter({ hasText: "Running sleep" }).waitFor();
+  // Each frame from the Stop: whether anything says it's going (its activity line, even fading out; Stop; a spinner) and
+  // whether Resume's there.
+  await page.evaluate(() => {
+    const frames = (window.__frames = []);
+    const look = () => {
+      const going = !!document.querySelector('.messages:not([hidden]) :is(.reply-pending, .reply-left), .thread-composer .send[aria-label="Stop"], .thread-composer .send .spin');
+      frames.push({ going, resume: !!document.querySelector('.thread-composer .send[aria-label="Resume"]') });
+      if (frames.length > 2000) requestAnimationFrame(look);
+    };
+    document.querySelector('.thread-composer .send[aria-label="Stop"]').click();
+    // From the first frame painted after it.
+    requestAnimationFrame(look);
+  });
+  await page.locator(resumeButton).waitFor();
+  // Its call's line, ended Stopped, in its reply (a command's line names its program alone).
+  await log.locator(".tool-call-title").getByText("Run sleep", { exact: true }).waitFor();
+  assert.equal((await page.evaluate(() => window.__frames.filter((f) => f.going))).length, 0, "nothing says it's going from the frame Stop's pressed");
+  assert.equal(await live.evaluate((c) => c.prompts.length), 2);
+  // A message sent as the stopped reply ends: shown sent at once, in no queue, its turn going; answered once the agent's ended.
+  await input.fill("Focus on tax");
+  await input.press("Enter");
+  await log.locator(".user-message", { hasText: "Focus on tax" }).waitFor();
+  assert.equal(await log.locator(".steer-queue").count(), 0);
+  await page.locator('.thread-composer .send[aria-label="Stop"]').waitFor();
+  await live.evaluate((c) => c.ending.resolve());
+  await log.getByText("Answered turn 3", { exact: true }).waitFor();
+  const prompts = await live.evaluate((c) => c.prompts);
+  assert.ok(prompts[2].includes("Focus on tax"));
+  assert.deepEqual(errors, []);
+});
+
+test("Stop as a chat's first reply starts, its agent throwing as it's stopped: reset to its message, never a failure", async (t) => {
+  const { app, page, errors } = await folderless(t);
+  // Slow to start, and stopped meanwhile it throws, as a real agent's runtime does ("This operation was aborted").
+  const live = await app.evaluateHandle(({ app }) => {
+    const load = process.getBuiltinModule("node:module").createRequire(app.getAppPath() + "/dist/main/main.js");
+    const control = { asked: Promise.withResolvers() };
+    load("./cli-agents/codex").codex.run = async (_, turn) => {
+      if (turn.ephemeral) return turn.emit({ type: "text", delta: "Review checkout totals" });
+      control.asked.resolve();
+      await new Promise((resolve) => turn.signal.addEventListener("abort", resolve, { once: true }));
+      turn.signal.throwIfAborted();
+    };
+    return control;
+  });
+  const initial = page.locator(".new-chat textarea");
+  await initial.fill(question);
+  await initial.press("Enter");
+  await live.evaluate((c) => c.asked.promise);
+  // Within 5 s of its send, Stop resets to it (the user's call, Dec 23): its words back in the box, no Undo reset.
+  await page.locator('.thread-composer .send[aria-label="Stop"]').click();
+  await page.waitForFunction((words) => document.querySelector(".thread-composer textarea")?.value === words, question);
+  await untilIdle(page);
+  await delay(500);
+  assert.equal(await page.locator(".messages:not([hidden]) .user-message").count(), 0);
+  assert.equal(await page.locator(".messages:not([hidden]) .reset-undo").count(), 0, "no Undo reset");
+  assert.equal(await page.locator(".error-popup").count(), 0, "a Stop's never shown as a failure");
+  assert.deepEqual(errors, []);
+});
+
+test("Stop withdraws a reply the page hasn't started yet: its one message reset to, never sent to the agent", async (t) => {
+  const { app, page, errors } = await folderless(t);
+  const live = await agent(app, false);
+  await page.fill(".new-chat textarea", question);
+  await page.press(".new-chat textarea", "Enter");
+  await page.getByText(continuation, { exact: true }).waitFor();
+  await page.locator('.thread-composer .send[aria-label="Send"]:disabled').waitFor();
+  const id = await page.locator(".thread").getAttribute("data-chat");
+  // Hold the page's response to chat:reply until Stop lands in the main process.
+  const pending = await app.evaluateHandle(({ app, BrowserWindow }) => {
+    const load = process.getBuiltinModule("node:module").createRequire(app.getAppPath() + "/dist/main/main.js");
+    const received = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    BrowserWindow.getAllWindows()[0].webContents.ipc.handleOnce("reply", async (_, args) => {
+      received.resolve(args);
+      await release.promise;
+      return load("./ai").reply(...args);
+    });
+    return { received, release };
+  });
+  await page.evaluate((id) => window.api.sendSteer(id, "Check tax too", []), id);
+  assert.deepEqual(await pending.evaluate((c) => c.received.promise), [id, true]);
+  // The turn's one message (sent with no reply going), just sent: Stop resets to it (the user's calls, Dec 23), the reply the
+  // page hadn't started withdrawn; its words back in the box, no Undo reset.
+  await page.locator(".messages:not([hidden]) .user-message", { hasText: "Check tax too" }).waitFor();
+  await page.locator('.thread-composer .send[aria-label="Stop"]').click();
+  const input = page.locator(".thread-composer textarea");
+  await page.waitForFunction(() => document.querySelector(".thread-composer textarea")?.value === "Check tax too");
+  assert.equal(await page.locator(".messages:not([hidden]) .user-message", { hasText: "Check tax too" }).count(), 0);
+  assert.equal(await page.locator(".messages:not([hidden]) .reset-undo").count(), 0);
+  await pending.evaluate((c) => c.release.resolve());
+  await untilIdle(page, id);
+  assert.equal(await live.evaluate((c) => c.prompts.length), 1);
+  await input.fill("Focus on shipping instead");
+  await input.press("Enter");
+  await page.locator('.thread-composer .send[aria-label="Send"]:disabled').waitFor();
+  const saved = await page.evaluate(async () => {
+    const [info] = (await window.api.getState()).threads;
+    return { ...info, ...(await window.api.readChat(info.id)) };
+  });
+  assert.deepEqual(saved.messages.filter((m) => m.role === "user").map((m) => m.text), [question, "Focus on shipping instead"]);
+  assert.equal(saved.stopped, undefined);
+  assert.equal(await live.evaluate((c) => c.prompts.length), 2);
+  assert.deepEqual(errors, []);
+});
+
+test("the task warning leads to the interrupted agent and clears when it resumes", async (t) => {
+  const first = await folderless(t);
+  await first.app.close();
+  const dir = path.join(first.data, "threads");
+  fs.mkdirSync(dir, { recursive: true });
+  const at = Date.now();
+  const task = {
+    id: randomUUID(), projectId: "no-project", worktreePath: null, worktreeLabel: "", title: "Review changes",
+    createdAt: at, updatedAt: at, model: "codex/test", autoApprove: false, messages: [],
+  };
+  const child = {
+    ...task, id: randomUUID(), title: "Check refunds", taskId: task.id, role: "agent", createdAt: at + 1,
+    stopped: { at, by: "quit" }, messages: [{ id: randomUUID(), role: "user", text: question, createdAt: at }],
+  };
+  const canceled = { ...task, id: randomUUID(), title: "Canceled task", canceledAt: at };
+  for (const item of [task, child, canceled]) fs.writeFileSync(path.join(dir, item.id + ".json"), JSON.stringify(item));
+  const { page, app, errors } = await first.relaunch();
+  await agent(app, false);
+  const row = page.locator('.kanban .task-row[data-title="Review changes"]');
+  await row.locator(".interrupted-icon").waitFor();
+  // One canceled before statuses went: in Sessions as any other (the user's call, Dec 21).
+  await page.locator('.kanban-group[data-group="sessions"] .task-row[data-title="Canceled task"]').waitFor();
+  await row.click();
+  await page.locator(`.thread[data-chat="${child.id}"]`).waitFor();
+  await page.locator('.main-tab[aria-selected="true"] .interrupted-icon').waitFor();
+  // On its sidebar row too, though under its ⋯ while it's the session shown (the user's call, Dec 20).
+  await page.locator(".project-tasks .interrupted-icon").waitFor({ state: "attached" });
+  const resume = page.locator(resumeButton);
+  await resume.hover();
+  await page.getByRole("tooltip", { name: "Resume" }).waitFor();
+  const prefix = shotPrefix();
+  if (prefix) {
+    await app.evaluate(({ nativeTheme }) => (nativeTheme.themeSource = "dark"));
+    await page.emulateMedia({ colorScheme: "dark" });
+    await page.screenshot({ path: path.join(TMP, "shots", prefix + "-agent.png"), scale: "css" });
+  }
+  await resume.click();
+  await page.getByText(continuation, { exact: true }).waitFor();
+  await page.locator(".interrupted-icon").first().waitFor({ state: "detached" });
+  assert.equal(await resume.count(), 0);
+  assert.deepEqual(errors, []);
+});
+
+/** The mock model in the stand-in agent's place: its replies quote what they're sent, word by word; /tool calls a tool. */
+const mockModel = (app) => app.evaluate(({ app }) => {
+  const load = process.getBuiltinModule("node:module").createRequire(app.getAppPath() + "/dist/main/main.js");
+  const { Providers } = load("./providers");
+  Providers.prototype.agentFor = async () => null;
+  Providers.prototype.languageModel = load("./providers/mock").mockModel;
+});
+
+/** `read`'s answer once it has one. */
+async function polled(read, what, ms = 15000) {
+  for (const until = Date.now() + ms; Date.now() < until; await delay(50)) {
+    const value = read();
+    if (value) return value;
+  }
+  assert.fail(what);
+}
+
+test("a quit resumes the chats replying or asked for, not one stopped, withdrawn, over or waiting on the user", async (t) => {
+  t.after(() => replies.clear());
+  const going = (more = {}) => ({ state: "going", controller: new AbortController(), since: 1, message: null, stopped: false, keepSteers: false, take: async () => [], undelivered: false, ...more });
+  replies.set("asked", { state: "asked" });
+  replies.set("streaming", going());
+  replies.set("stopped", going({ stopped: true }));
+  replies.set("withdrawn", going({ withdrawn: true }));
+  replies.set("over", going({ over: true }));
+  const asker = going();
+  replies.set("asker", asker);
+  const answer = Promise.withResolvers();
+  const waiting = asking(asker, answer.promise);
+  assert.deepEqual(resumableOnQuit(), ["asked", "streaming"]);
+  answer.resolve("8%");
+  await waiting;
+  assert.deepEqual(resumableOnQuit(), ["asked", "streaming", "asker"]);
+});
+
+test("a chat going on by itself replies on its own model or not at all, however long its reply waits to start", async (t) => {
+  assert.throws(() => onItsModel({ model: "codex/local" }, "openai/cloud"), NotItsModel);
+  onItsModel({ model: "codex/local" }, "codex/local");
+  onItsModel({}, "openai/cloud");
+  // Its request keeps its model through the page's retries (each 3 s), past a minute, till a reply takes it or it's dropped.
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  t.after(() => replies.clear());
+  askPage("chat", async () => ({ messages: [{ role: "user" }] }), () => {}, () => {});
+  askedOn("chat", "codex/local");
+  for (let i = 0; i < 25; i++) {
+    t.mock.timers.tick(3000);
+    await turn();
+  }
+  assert.equal(modelAsked("chat"), "codex/local");
+  replies.delete("chat");
+  assert.equal(modelAsked("chat"), undefined);
+});
+
+test("a background agent cut off as Void quits goes on by itself, its report reaching its parent as ever", async (t) => {
+  const first = await folderless(t);
+  await mockModel(first.app);
+  // Quoted word by word, 40 ms a word: twelve seconds of reply, time to quit partway.
+  const prompt = Array.from({ length: 300 }, (_, i) => `word${i}`).join(" ");
+  const input = first.page.locator(".new-chat textarea");
+  await input.fill(`/tool start_background_agent ${JSON.stringify({ title: "Slow one", prompt })}`);
+  await input.press("Enter");
+  const chats = () => savedChats(first.data);
+  const agent = await polled(() => chats().find((c) => c.role === "background"), "No background agent started");
+  const draft = path.join(first.data, "reply-drafts", agent.id + ".json");
+  await polled(() => fs.existsSync(draft) && fs.readFileSync(draft, "utf8").includes("word5"), "The agent never got partway");
+  await first.app.close();
+  await first.relaunch(mockModel);
+  const report = await polled(() => chats().find((c) => c.id === agent.parentId).messages.find((m) => m.text.startsWith("[agent report] ")), "No report", 30000);
+  assert.match(report.text, /^\[agent report\] Background agent Slow one finished/);
+  const done = chats().find((c) => c.id === agent.id);
+  assert.deepEqual(done.messages.map((m) => m.role), ["user", "assistant", "user", "assistant"]);
+  assert.deepEqual([done.messages[2].text, done.messages[2].app], [resumeWords, true]);
+});
+
+test("a chat whose model isn't there as Void starts again waits for Resume: never sent to another model by itself", async (t) => {
+  const first = await folderless(t);
+  await agent(first.app, true);
+  const input = first.page.locator(".new-chat textarea");
+  await input.fill(question);
+  await input.press("Enter");
+  await first.page.getByText(partial, { exact: true }).waitFor();
+  const id = await first.page.locator(".thread[data-chat]").getAttribute("data-chat");
+  await first.app.close();
+  // Its model not there as the app starts again (a local one not up yet, say).
+  const agents = path.join(first.data, "cli-agents.json");
+  const config = JSON.parse(fs.readFileSync(agents, "utf8"));
+  config.codex.models = [{ id: "other", label: "Other" }];
+  fs.writeFileSync(agents, JSON.stringify(config));
+  const { page, app } = await first.relaunch(async (app) => {
+    await agent(app, false);
+    // Told once the chats the quit cut off have been gone on with, or not.
+    await app.evaluate(({ app }) => {
+      const resume = process.getBuiltinModule("node:module").createRequire(app.getAppPath() + "/dist/main/main.js")("./resumeAfterQuit");
+      const { resumeCutOff } = resume;
+      globalThis.resumed = Promise.withResolvers();
+      resume.resumeCutOff = (...args) => resumeCutOff(...args).finally(() => globalThis.resumed.resolve());
+    });
+  });
+  await app.evaluate(() => globalThis.resumed.promise);
+  assert.equal((await page.evaluate(() => window.api.getState())).replying.includes(id), false);
+  const chat = savedChats(first.data).find((c) => c.id === id);
+  assert.equal(chat.stopped?.by, "quit");
+  assert.deepEqual(chat.messages.map((m) => m.role), ["user", "assistant"]);
+});
+
+/** A screenshot pasted into a field, as the clipboard has one: a PNG of its own color, so each box's is told apart. */
+const paste = (field, color) => field.evaluate(async (el, color) => {
+  const canvas = Object.assign(document.createElement("canvas"), { width: 30, height: 15 });
+  const draw = canvas.getContext("2d");
+  draw.fillStyle = color;
+  draw.fillRect(0, 0, 30, 15);
+  const png = await new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
+  const clipboardData = new DataTransfer();
+  clipboardData.items.add(new File([png], "Screenshot.png", { type: "image/png" }));
+  el.dispatchEvent(new ClipboardEvent("paste", { clipboardData, bubbles: true, cancelable: true }));
+}, color);
+const boxNow = (composer) => composer.evaluate((box) => ({ text: box.querySelector("textarea").value, images: [...box.querySelectorAll(".file-card img")].map((img) => img.src) }));
+
+test("what's typed and pasted in a chat's box and the board's, not sent, is there after a restart, till it's sent", async (t) => {
+  const first = await folderless(t);
+  await agent(first.app, false);
+  const { page } = first;
+  const board = page.locator(".new-chat .composer");
+  const chat = page.locator(".thread-composer .composer");
+  await board.locator("textarea").fill(question);
+  await board.locator("textarea").press("Enter");
+  await page.getByText(continuation, { exact: true }).waitFor();
+  const id = await page.locator(".thread[data-chat]").getAttribute("data-chat");
+  await chat.locator("textarea").fill("Fix the totals on this screen");
+  await paste(chat.locator("textarea"), "#238baf");
+  await chat.locator(".file-card img").waitFor();
+  const inChat = await boxNow(chat);
+  await page.locator(".page-title .crumb").click();
+  await board.locator("textarea").fill("Plan the refund flow like this");
+  await paste(board.locator("textarea"), "#d9480f");
+  await board.locator(".file-card img").waitFor();
+  const onBoard = await boxNow(board);
+  await first.app.close();
+  const { page: next, errors } = await first.relaunch((app) => agent(app, false));
+  assert.deepEqual(await boxNow(next.locator(".new-chat .composer")), onBoard);
+  await next.locator(".kanban .task-row").click();
+  const nextChat = next.locator(".thread-composer .composer");
+  await nextChat.locator(".file-card img").waitFor();
+  assert.deepEqual(await boxNow(nextChat), inChat);
+  // Sent: gone from its box, and from the disk, so it doesn't come back.
+  await nextChat.locator("textarea").press("Enter");
+  assert.deepEqual(await boxNow(nextChat), { text: "", images: [] });
+  await polled(() => !fs.existsSync(path.join(first.data, "composer-drafts", id + ".json")), "The chat's draft stayed after it was sent");
+  assert.deepEqual(errors, []);
+});
+
+test("a chat waiting on the user's answer as Void quits is theirs to go on with, not resumed by itself", async (t) => {
+  const first = await folderless(t);
+  await mockModel(first.app);
+  const input = first.page.locator(".new-chat textarea");
+  await input.fill('/tool ask_user_text {"question":"What tax rate should I use?"}');
+  await input.press("Enter");
+  await first.page.locator(".messages .asks .question-other").waitFor();
+  assert.equal((await first.page.evaluate(() => window.api.getState())).replying.length, 1);
+  await first.app.close();
+  assert.equal(fs.existsSync(path.join(first.data, "resume-after-quit.json")), false);
+  assert.deepEqual(first.errors, []);
+});
+
+test("Resume after the step limit continues the same reply with a pause icon, and never answers a question", async (t) => {
+  const { app, page, errors } = await folderless(t);
+  await app.evaluate(({ app }) => {
+    const load = process.getBuiltinModule("node:module").createRequire(app.getAppPath() + "/dist/main/main.js");
+    const { Providers } = load("./providers");
+    load("./agent/loop").MAX_STEPS = 2;
+    Providers.prototype.agentFor = async () => null;
+    Providers.prototype.languageModel = load("./providers/mock").mockModel;
+  });
+  const input = page.locator(".new-chat textarea");
+  const steps = ["Check totals", "Check tax", "Check refunds"];
+  await input.fill(steps.map((content) => "/tool todo_write " + JSON.stringify({ todos: [{ content, status: "completed" }] })).join("\n"));
+  await input.press("Enter");
+  const resume = page.locator(resumeButton);
+  await resume.waitFor();
+  await page.locator(".ran-out .lucide-circle-pause").waitFor();
+  assert.equal(await page.locator(".interrupted-icon").count(), 0);
+  await resume.click();
+  const send = page.locator('.thread-composer .send[aria-label="Send"]:disabled');
+  await send.waitFor();
+  const { messages } = await page.evaluate(async () => window.api.readChat((await window.api.getState()).threads[0].id));
+  assert.deepEqual(messages.map((m) => m.role), ["user", "assistant"]);
+  assert.equal(messages[1].finished, true);
+  assert.equal(messages[1].parts.filter((p) => p.type === "tool-todo_write").length, 3);
+  const composer = page.locator(".thread-composer textarea");
+  await composer.fill('/tool ask_user_text {"question":"What tax rate should I use?"}');
+  await composer.press("Enter");
+  // The reply waits on its answer, given in the question box: no Resume meanwhile, nor once it's gone on with it.
+  const line = page.locator(".messages .asks .question-other");
+  await line.waitFor();
+  assert.equal(await resume.count(), 0);
+  await line.fill("8%");
+  await line.press("Enter");
+  await send.waitFor();
+  assert.equal(await resume.count(), 0);
+  assert.deepEqual(errors, []);
+});

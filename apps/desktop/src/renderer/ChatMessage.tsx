@@ -1,0 +1,204 @@
+import type { UIMessage } from "ai";
+import clsx from "clsx";
+import { use, useId, useState } from "react";
+import { senderLabel } from "../shared/messages";
+import type { Message, MessagePermission } from "../shared/types";
+import { AskFoot, AskHead } from "./AskPager";
+import { ChatButton, CopyButton, useAway } from "./Markdown";
+import { useMessageReceipt } from "./messageReceipts";
+import { MessageSender, useMessageFold } from "./MessageText";
+import { useAppState } from "./queries";
+import { MenuOn } from "./RightClickMenu";
+import { useSharedChat } from "./sharedChatLink";
+import { tabNameOf } from "./shell";
+import { Tip } from "./Tip";
+import { CallState, failedCall, inputOf, isRecord, menuOf, PendingRequests, running, type Part } from "./ToolCall";
+import { Caret } from "./ui/Caret";
+
+type Source = NonNullable<Message["viaChat"]>;
+
+/** Attribution comes only from the saved message, never a prefix in the words the agent wrote. */
+export function messageAuthor(message: UIMessage, remote: boolean) {
+  const sender = senderLabel(message, remote);
+  const source = isRecord(message.metadata) && message.metadata.viaChat;
+  let viaChat: Source | undefined;
+  if (source === true) viaChat = true;
+  else if (isRecord(source) && typeof source.sharedId === "string") viaChat = { sharedId: source.sharedId };
+  else if (isRecord(source) && typeof source.id === "string" && typeof source.title === "string") viaChat = { id: source.id, title: source.title };
+  return { sender, viaChat };
+}
+
+interface IncomingProps {
+  viaChat: Source;
+  sender?: string | undefined;
+  text: string;
+  /** Show the pending request before the recipient decides, not a later copy in the transcript. */
+  defaultOpen?: boolean;
+  /** Permission cards and pending outbox rows have their own actions below the message. */
+  hideCopy?: boolean;
+}
+
+/** The recipient, from a queued steer or request through to the saved transcript. */
+export function IncomingMessage({ viaChat, sender, ...props }: IncomingProps) {
+  if (viaChat !== true && "id" in viaChat) return <ChatMessage {...props} {...viaChat} />;
+  const sharedId = viaChat === true ? undefined : viaChat.sharedId;
+  return <ChatMessage {...props} sharedId={sharedId} title="" sender={sender ?? "Teammate"} />;
+}
+
+/**
+ * Your agent asking to message a teammate's (docs/design.md, Asks), as every ask is: over its box, Message permission; in it, the
+ * line and its words opened; Reject and Approve in its last row, Approve last, filled. Only the checked request provides these
+ * controls. The tool input is never an authorization.
+ */
+export function SendMessage({ request, answer }: { request: MessagePermission; answer: (send: boolean) => void }) {
+  const { chatId, by, title, text } = request;
+  // A teammate's chat by its shared id and its owner; one of the user's own by its id, linked as a sent message's is.
+  const destination = by ? { sharedId: chatId, sender: by } : { id: chatId };
+  return (
+    <div className="asks-shown chat-request pending-request" tabIndex={-1} role="group" aria-label={by ? `Send message to ${by}’s agent ${title}` : `Send message to ${title}`}>
+      <AskHead what="Message permission" />
+      <div className="asks-box">
+        <div className="asks-body">
+          <ChatMessage {...destination} title={title} text={text} status="confirm" defaultOpen hideCopy />
+        </div>
+        <AskFoot>
+          <button type="button" className="button" onClick={() => answer(false)}>Reject</button>
+          <button type="button" className="button primary" onClick={() => answer(true)}>Approve</button>
+        </AskFoot>
+      </div>
+    </div>
+  );
+}
+
+const sendHeadline = "Send a message to";
+const LABEL = {
+  confirm: sendHeadline, requested: `Requested · ${sendHeadline}`,
+  sending: "Sending a message to", waiting: "Waiting for you", sent: "Sent a message to", queued: "Queued a message for",
+  declined: "Declined ·", revoked: "Revoked ·", failed: "Couldn’t send a message to", unknown: "Delivery unconfirmed ·",
+};
+
+/** A completed tool call need not mean a sent message. Only the actual result can say that. */
+function statusOf(part: Part, status: unknown, waiting: boolean): keyof typeof LABEL {
+  if (waiting || part.state === "approval-requested") return "waiting";
+  if (running(part) || (part.state === "output-available" && part.preliminary)) return "sending";
+  if (part.state === "approval-responded") return part.approval.approved ? "sending" : "declined";
+  if (part.state === "output-denied") return "declined";
+  if (part.state === "output-error") return failedCall(part) ? "failed" : "declined";
+  if (status === "sent" || status === "queued" || status === "requested" || status === "declined") return status;
+  return "unknown";
+}
+
+export function OutgoingMessage({ part }: { part: Part }) {
+  const input = inputOf(part);
+  const output = part.state === "output-available" && isRecord(part.output) ? part.output : {};
+  const request = running(part) && use(PendingRequests).find((r) => r.id === part.toolCallId);
+  if (request && request.kind !== "message") return null;
+  const status = statusOf(part, output.status, !!request);
+  const target = output.id ?? input.id;
+  const id = typeof target === "string" ? target : "";
+  const title = typeof output.title === "string" ? output.title : "";
+  const by = typeof output.by === "string" ? output.by : "";
+  const destination = by ? { title, sharedId: id, sender: by } : { title, id };
+  const props = { ...destination, text: typeof input.message === "string" ? input.message : "", call: part };
+  if (status !== "requested") return <ChatMessage {...props} status={status} />;
+  // Older sends lack a receipt. Two messages with identical text can have opposite decisions.
+  if (typeof output.inboxId !== "string" || !id) return <ChatMessage {...props} status="unknown" />;
+  return <RequestedMessage {...props} inboxId={output.inboxId} sharedId={id} />;
+}
+
+function RequestedMessage({ inboxId, ...props }: ChatMessageProps & { inboxId: string; sharedId: string }) {
+  const status = useMessageReceipt(inboxId, props.sharedId);
+  return <ChatMessage {...props} status={status} />;
+}
+
+interface ChatMessageProps extends Omit<IncomingProps, "viaChat"> {
+  id?: string;
+  sharedId?: string | undefined;
+  title: string;
+  call?: Part;
+  status?: keyof typeof LABEL;
+}
+
+type RouteProps = ChatMessageProps & { open: boolean; toggle: () => void };
+
+/** Local links use the tab name. Only shared links need a cloud lookup. */
+function MessageRoute(props: RouteProps) {
+  if (props.sharedId) return <SharedRoute {...props} sharedId={props.sharedId} />;
+  if (props.id) return <LocalRoute {...props} />;
+  return <RouteLabel {...props} />;
+}
+
+function LocalRoute(props: RouteProps) {
+  const state = useAppState();
+  const away = useAway(props.id);
+  const local = state?.threads.find((thread) => thread.id === props.id);
+  if (!local || !state) return <RouteLabel {...props} />;
+  const title = tabNameOf(state, local.id) ?? (props.title || local.title);
+  return <RouteLabel {...props} title={title} chat={local.id} away={away} />;
+}
+
+function SharedRoute(props: RouteProps & { sharedId: string }) {
+  const shared = useSharedChat(props.sharedId);
+  return <RouteLabel {...props} {...shared} />;
+}
+
+/** The name opens the chat (`away`: where it is, whole, if it's in another task). The rest of the header, through the caret, toggles the message. */
+function RouteLabel(props: RouteProps & { chat?: WindowEventMap["void:open-chat"]["detail"]; away?: readonly string[] | null | undefined }) {
+  const { sender, title, chat, away, status, text, open, toggle } = props;
+  const name = sender ? title : title || "another chat";
+  const labelId = useId();
+  const link = status !== "waiting" && chat;
+  const label = (
+    <>
+      {status ? LABEL[status] : "Received a message from"}
+      {sender && <> <bdi>{sender}</bdi>’s agent</>}
+      {status !== "waiting" && !link && name && <> <bdi>{name}</bdi></>}
+    </>
+  );
+  return (
+    <span className="chat-message-route" id={labelId} aria-live={status ? "polite" : undefined}>
+      {text ? (
+        <Tip cut label={sender ? label : <bdi>{name}</bdi>}>
+          <button type="button" className="chat-message-toggle label" aria-labelledby={labelId} aria-expanded={open} onClick={toggle}>
+            {label}
+          </button>
+        </Tip>
+      ) : <span className="label">{label}</span>}
+      {link && <> <ChatButton chat={link} cut away={away}><bdi>{name}</bdi></ChatButton></>}
+    </span>
+  );
+}
+
+function ChatMessage(props: ChatMessageProps) {
+  const { text, sender, defaultOpen, hideCopy = false, call, status } = props;
+  const [open, setOpen] = useState(!!defaultOpen);
+  const row = (
+    <div className={clsx("chat-message", status ? "outgoing" : "incoming")} data-status={status}>
+      <div className="chat-message-head">
+        {sender && <MessageSender name={sender} />}
+        <MessageRoute {...props} open={open} toggle={() => setOpen(!open)} />
+        {status && <CallState failed={status === "failed"} busy={status === "sending"} waiting={status === "waiting"} />}
+        {text && <Caret open={open} />}
+      </div>
+      {open && text && <MessageDetails text={text} hideCopy={hideCopy} />}
+      {status === "failed" && call?.state === "output-error" && <p className="tool-call-error">{call.errorText}</p>}
+    </div>
+  );
+  return call ? <MenuOn entries={() => menuOf(call)}>{row}</MenuOn> : row;
+}
+
+/** Measure for See more only when the words are mounted. Copy always takes the whole message. */
+function MessageDetails({ text, hideCopy }: Pick<IncomingProps, "text" | "hideCopy">) {
+  const { words, more, fold } = useMessageFold(text);
+  return (
+    <div className={clsx("chat-message-details", fold)}>
+      <div ref={words} className="message-text chat-message-body">{text}</div>
+      {(more || !hideCopy) && (
+        <div className="chat-message-actions">
+          {more}
+          {!hideCopy && <CopyButton className="message-copy" text={text} what="the message" />}
+        </div>
+      )}
+    </div>
+  );
+}
