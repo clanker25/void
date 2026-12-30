@@ -1,0 +1,143 @@
+/* A light moves between the two memory lists when a new memory syncs. */
+.sync {
+  --pane: #191817;
+  --pane-line: #2b2926;
+  --pane-muted: #a19b93;
+  --pad: 10px;
+  --row-height: 30px;
+  --row-gap: 6px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: auto 28px auto;
+  width: var(--demo-width);
+}
+
+.pane {
+  min-width: 0;
+  overflow: hidden;
+  border: 1px solid var(--pane-line);
+  border-radius: 10px;
+  background: var(--pane);
+  box-shadow: 0 18px 44px rgb(0 0 0 / 0.4);
+}
+
+/* Whose Void it is: their circle and name, as a window's title. */
+.head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 37px;
+  padding: 0 12px;
+  border-bottom: 1px solid var(--pane-line);
+  color: var(--pane-muted);
+  font-size: 12px;
+}
+
+/* Keep the four most recent memories in view. */
+.items {
+  height: calc(2 * var(--pad) + 4 * var(--row-height) + 3 * var(--row-gap));
+  padding: var(--pad);
+  overflow: hidden;
+  -webkit-mask-image: linear-gradient(transparent, #000 var(--pad));
+  mask-image: linear-gradient(transparent, #000 var(--pad));
+}
+
+.list {
+  --scrolled: 0;
+  display: grid;
+  grid-auto-rows: var(--row-height);
+  gap: var(--row-gap);
+  translate: 0 calc(-1 * var(--scrolled) * (var(--row-height) + var(--row-gap)));
+  transition: translate 500ms cubic-bezier(0.2, 0.7, 0.2, 1);
+}
+
+.item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 0 9px;
+  border-radius: 8px;
+  color: #d9d5cf;
+  box-shadow: inset 0 0 0 1px var(--pane-line);
+  font-size: 12px;
+  opacity: 0;
+  translate: 0 6px;
+  transition: opacity 400ms ease, translate 500ms cubic-bezier(0.2, 0.7, 0.2, 1), box-shadow 1.4s ease;
+}
+
+.item[data-shown] {
+  opacity: 1;
+  translate: none;
+}
+
+.item span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.item svg {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  color: var(--pane-muted);
+}
+
+/* Just come: a light round it, fading over a second or so. */
+.item[data-fresh] {
+  box-shadow: inset 0 0 0 1px rgb(255 255 255 / 0.32), 0 0 24px rgb(255 255 255 / 0.12);
+  transition-duration: 400ms, 500ms, 300ms;
+}
+
+/* The sync pulse crosses the gap between Andrew and Mathew in either direction. */
+.wires {
+  position: relative;
+  grid-column: 1;
+  grid-row: 2;
+}
+
+.wire {
+  position: absolute;
+  inset: -1px auto -1px 50%;
+  width: 1px;
+  background: linear-gradient(rgb(255 255 255 / 0.12), rgb(255 255 255 / 0.36), rgb(255 255 255 / 0.12));
+  opacity: 0;
+  transition: opacity 300ms ease;
+}
+
+.wire[data-on] {
+  opacity: 1;
+}
+
+.wire i {
+  position: absolute;
+  top: -3px;
+  left: -2.5px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: 0 0 10px 2px rgb(255 255 255 / 0.5);
+  opacity: 0;
+}
+
+.wire[data-on] i {
+  animation: cross 550ms cubic-bezier(0.5, 0, 0.5, 1) both;
+}
+
+.wire[data-on][data-from="bottom"] i {
+  animation-direction: reverse;
+}
+
+@keyframes cross {
+  from {
+    top: -3px;
+    opacity: 1;
+  }
+
+  to {
+    top: calc(100% - 3px);
+    opacity: 1;
+  }
+}

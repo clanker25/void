@@ -1,0 +1,872 @@
+.main-header {
+  gap: 8px;
+}
+
+/*
+ * 2 in from the bar's left, as its tabs are from its top and bottom (no Back before them: the title bar's crumbs go back). As
+ * wide as its tabs and their +, no wider, so what follows them (Create PR) is right after them, the bar's own room (moving
+ * the window) after that; more tabs than fit, it narrows and they scroll. Its list runs out to the bar's edges (or to what
+ * follows it), the bar's insets inside it: scrolled, its tabs go right to them, never cut off short of them over a strip of
+ * the bar.
+ */
+.main-tabs {
+  position: relative;
+  display: flex;
+  flex: 0 1 auto;
+  align-self: stretch;
+  min-width: 0;
+  margin: 0 -8px;
+}
+
+.main-tabs:last-child {
+  margin-right: -6px;
+}
+
+/*
+ * A bar's tabs (and the chat's +), 2 apart: more than fit scroll sideways in their list (its own scrollbar hidden:
+ * useTabScrollbar's), never the page. The room between them is to see, not a gap to point at: each reaches halfway across
+ * it (below), so a pointer going along them is always over one or another (the user's call, Dec 17).
+ */
+.main-tab-list,
+.side-tab-list {
+  display: flex;
+  gap: 2px;
+  min-width: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+}
+
+.main-tab-list {
+  flex: 1;
+  align-items: center;
+  padding: 0 8px 0 2px;
+}
+
+.main-tabs:last-child > .main-tab-list {
+  padding-right: 6px;
+}
+
+.side-tab-list {
+  align-self: stretch;
+}
+
+/*
+ * Their scrollbar, as VS Code's (tabScrollbar.tsx): a thumb 3 high floating over the bar's bottom edge, taking no room,
+ * --scrollbar (faint); in fast as the tabs are pointed at or scrolled, out slowly a moment after.
+ */
+.tab-thumb {
+  position: absolute;
+  bottom: -1px;
+  height: 3px;
+  background: var(--scrollbar);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.8s ease;
+}
+
+.tab-thumb[data-shown] {
+  opacity: 1;
+  transition-duration: 0.1s;
+}
+
+/* Dragged, over the tabs it passes. */
+.main-tab-item.dragging,
+.side-tab.dragging {
+  z-index: 1;
+  background: var(--bg);
+}
+
+/* Its words in --text, as a row's are, shown or not (nothing darkens as it's clicked); an icon in it --muted. An open
+   file's tab's too (FilesView.css). */
+.main-tab,
+.side-tab-main,
+.file-tab-main {
+  display: flex;
+  align-items: center;
+  height: 100%;
+  padding: 0 10px;
+  cursor: pointer;
+}
+
+/*
+ * Its words typed over (TabItem, double-clicked: the user's call, Dec 26): a field where they were, as wide as what's typed,
+ * the tab following it; the text cursor over it, not the hand.
+ */
+.main-tab.renaming {
+  cursor: text;
+}
+
+.main-tab-input {
+  flex: none;
+  min-width: 2ch;
+  max-width: 200px;
+  field-sizing: content;
+}
+
+/* Its × over its end, the tab's width as it was (no room kept for it: the user's call, Dec 23). */
+.main-tab-end {
+  position: relative;
+  display: grid;
+  flex: none;
+  align-items: center;
+  width: calc-size(max-content, round(up, size, 1px));
+  height: 100%;
+  margin-right: 4px;
+  cursor: pointer;
+}
+
+.main-tab-end > * {
+  grid-area: 1 / 1;
+  justify-self: end;
+}
+
+/* Its lines 8 after its words, then its state (.tab-mark), at its end. */
+.main-tab > .main-tab-lines {
+  margin-left: 8px;
+  gap: 4px;
+  font-size: var(--text-xs);
+  white-space: nowrap;
+}
+
+/* Close over the content without widening the tab. The main tab's end already has a 4px margin. */
+.main-tab-end:has(> .main-tab-close:only-child) {
+  position: absolute;
+  right: 0;
+}
+
+/* Its × shown (pointed at, or its × come to from the keys), over its state, which makes way for it as a row's does for its ⋯. */
+.main-tab-item:is(:hover, :has(.main-tab-close:focus-visible)):has(> .main-tab-end) > .main-tab > .tab-mark {
+  visibility: hidden;
+}
+
+.side-tab-close,
+.file-tab-close {
+  position: absolute;
+  right: 4px;
+}
+
+/* The × starts 22px from the edge. A side tab's label ends 10px in, and the file trigger includes its padding and unsaved
+   dot. Clear only the overlap, with a 12px fade before it. A chat tab fades nothing: its state ends it, under the ×. */
+.side-tab-main:has(+ .side-tab-close) > .label,
+.file-tab-main {
+  --tab-fade-end: calc(var(--tab-clear, 12px) + 12px);
+  mask-image: linear-gradient(to left, transparent var(--tab-clear, 12px), black var(--tab-fade-end));
+  mask-size: calc(100% + var(--tab-fade-end)) 100%;
+  mask-position: var(--tab-mask-position, left);
+}
+
+/*
+ * The column beside the chat's tabs: they move the window, as the chat's header does, but for its tabs and buttons. Its
+ * tabs 4 in from its left, inside their list: scrolled, they go right to the column's edge.
+ */
+.side-tabs {
+  position: relative;
+  align-self: stretch;
+  gap: 2px;
+  min-width: 0;
+  padding-left: 0;
+}
+
+/* The inset scrolls away with the first tab, so tabs reach the bar's edge as the list scrolls; 1 at its end, the last
+   tab's strip's room. */
+.side-tabs > .side-tab-list {
+  padding-right: 1px;
+  padding-left: 4px;
+}
+
+.side-tab {
+  min-width: 64px;
+  max-width: 220px;
+}
+
+.side-tab-main {
+  flex: 1;
+  gap: 6px;
+  min-width: 0;
+}
+
+/* Tab close buttons overlay the tab on hover or keyboard focus (ui.css). */
+.side-tab-close,
+.main-tab-close {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  border-radius: var(--radius-xs);
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.main-tab-close:disabled {
+  cursor: default;
+}
+
+/* + after the column's tabs: the task tabs' own (a small icon button, Plus 14), looking and pointed at the same; 1 after
+   its list's 1 of room at its end (where its last tab's strip reaches: the list's scrolling clips what's outside it). */
+.icon-button.tab-add {
+  margin-left: 1px;
+}
+
+/*
+ * A tab is its trigger wherever the pointer is on it or halfway across the room either side of it (unseen): one strip, the
+ * trigger's own (placed by its tab, the trigger static in it), over all of the tab and 1 out each side, its × above it and
+ * its own; so there it's pointed at, clicked (picked), right-clicked, dragged and middle-clicked as on its words (the user's
+ * calls, Dec 17: "always hovers one even in that space", "clicking should work etc everything", "i cant click on tabs from
+ * right of their x button"). A + reaches 1 after it, and back to its tab's half before it (the chat's, 1 of its 2; the
+ * column's, 3 of its 4).
+ */
+.main-tab-item > .main-tab::after,
+.side-tab > .side-tab-main::after {
+  position: absolute;
+  inset: 0 -1px;
+  content: "";
+}
+
+.main-tab-close,
+.side-tab-close,
+.file-tab-close {
+  z-index: 1;
+}
+
+.icon-button:is(.tab-add, .main-tab-add)::before,
+.icon-button:is(.tab-add, .main-tab-add)::after {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  content: "";
+}
+
+.icon-button:is(.tab-add, .main-tab-add)::before {
+  left: -1px;
+}
+
+.icon-button:is(.tab-add, .main-tab-add)::after {
+  right: -1px;
+}
+
+.icon-button:is(.tab-add, .main-tab-add) {
+  position: relative;
+}
+
+.icon-button.tab-add::before {
+  left: -3px;
+  width: 3px;
+}
+
+/* Either bar's +: the hand as its tabs and their × have it (an icon button elsewhere keeps the arrow). */
+.icon-button:is(.tab-add, .main-tab-add) {
+  cursor: pointer;
+}
+
+/* What fills the rest of a column: the split under the chat's title bar, a pane's body, Files' split, Plugins' list. */
+.main-split,
+.side-body,
+.files-split,
+.plugins-scroll {
+  flex: 1;
+  min-height: 0;
+}
+
+.main-pane,
+.conversation,
+.pane {
+  min-width: 0;
+}
+
+.conversation,
+.pane,
+.side-body {
+  display: flex;
+  flex-direction: column;
+}
+
+.chat-split,
+.pane {
+  height: 100%;
+}
+
+/* The lines between panes, dragged to size them. */
+.split-handle {
+  position: relative;
+  width: 1px;
+  background: var(--border);
+}
+
+.split-handle-row {
+  position: relative;
+  height: 1px;
+  background: var(--border);
+}
+
+/* Easier to grab than the 1px lines. */
+.split-handle::after,
+.split-handle-row::after {
+  position: absolute;
+  inset: 0 -4px;
+  content: "";
+}
+
+.split-handle-row::after {
+  inset: -4px 0;
+}
+
+.pane-header {
+  color: var(--muted);
+}
+
+.side-body {
+  position: relative;
+  overflow: hidden;
+}
+
+/*
+ * The column split (SideTabBar: a tab dragged to its bottom): two halves one over the other, each its tabs and its tab shown,
+ * the line between them dragged to size them (as the chat's is). The bottom half's tabs don't move the window: they're
+ * mid-window.
+ */
+.side-split {
+  flex: 1;
+  min-height: 0;
+}
+
+.side-half {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+/*
+ * Where a dragged tab goes, lit while it's over it: a half (split), or the column's bottom half (not split: `below`), --accent
+ * at 10% over it, outlined in it at 40%, as VS Code shows where a dragged tab splits its editors. Nothing while no tab's dragged.
+ */
+.side-drop {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  pointer-events: none;
+}
+
+.side-drop.below {
+  top: 50%;
+}
+
+.side-drop[data-over] {
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 40%, transparent);
+}
+
+/*
+ * A tab dragged: its look follows the pointer, as it sits in its bar (picked out only if it's the one shown, nothing pointed
+ * at), a hair of outline and shadow round it; where it was, and where it'd go among its bar's tabs, only empty room.
+ */
+.side-tab-look {
+  display: flex;
+  align-items: center;
+  height: 28px;
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+  box-shadow:
+    0 0 0 1px var(--border),
+    0 2px 8px rgb(0 0 0 / 0.08);
+  cursor: grabbing;
+}
+
+/* Under the pointer the whole drag, but never looking pointed at. */
+.side-tab.side-tab-look:hover {
+  background: var(--bg);
+}
+
+.side-tab.side-tab-look.selected {
+  background: linear-gradient(var(--selected), var(--selected)), var(--bg);
+}
+
+.side-tab.dragging {
+  opacity: 0;
+}
+
+/*
+ * While a tab's dragged, nothing under the pointer's pointed at, as with a task dragged on the board: its look follows the
+ * pointer a frame behind, and a tab it passes over would light for that frame.
+ */
+.side-tabs[data-dragging] .side-tab:not(.selected):hover {
+  background: none;
+}
+
+/* A side chat (docs/design.md, A side chat): a chat as any, its messages and input box inset as a pane's content is. */
+.side-body .messages,
+.side-body .thread-composer {
+  padding-inline: var(--inset);
+}
+
+.side-body .messages {
+  padding-inline-end: calc(var(--inset) - var(--scrollbar-size));
+}
+
+/*
+ * A new tab: what it can become, its choices in the middle of the column. Changes says its worktree's lines (+N −M) right
+ * after its word, as a row's indicators follow its words; Browser, how many previews it offers.
+ */
+.side-new {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  align-items: center;
+  justify-content: safe center;
+  gap: 12px;
+  min-height: 0;
+  padding: var(--inset) calc(var(--inset) - var(--scrollbar-size)) var(--inset) var(--inset);
+  overflow-y: auto;
+}
+
+.side-new-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  width: min(240px, 100%);
+}
+
+/* An empty browser tab's previews (docs/design.md, A preview): as wide as the longest needs. */
+.side-new-group.linked-previews {
+  width: calc-size(max-content, round(up, size, 2px));
+  min-width: min(240px, 100%);
+  max-width: min(480px, 100%);
+}
+
+/*
+ * The chat that made one, before its ›: cut short first, down to enough to say which it is, and only then the preview's own
+ * name. At 1000 to 1 that name still gave a hair, so its end went to an ellipsis.
+ */
+.linked-previews .preview-by {
+  flex-shrink: 100000;
+  min-width: calc-size(max-content, min(size, 64px));
+}
+
+/* 8 on each side of the ›, the row's gap counted. */
+.linked-previews .crumb-sep {
+  --crumb-before: 8px;
+  --crumb-after: 8px;
+  --bar-gap: 8px;
+}
+
+.ci {
+  flex: 1;
+  min-height: 0;
+  padding: 6px;
+  overflow: auto;
+}
+
+.ci-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.ci-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px var(--inset-row);
+  border-radius: var(--radius-sm);
+  color: var(--text);
+  text-decoration: none;
+}
+
+.ci-text {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.ci-detail {
+  color: var(--muted);
+  font-size: var(--text-sm);
+  line-height: var(--leading-sm);
+}
+
+.ci-detail code {
+  font-size: var(--text-xs);
+}
+
+.ci-link {
+  color: var(--muted);
+}
+
+.terminal-view {
+  flex: 1;
+  min-height: 0;
+  padding: 8px 0 0 12px;
+}
+
+.terminal-view .xterm {
+  height: 100%;
+}
+
+/* A worktree's terminal while it isn't shown: in the window, so xterm goes on drawing it, but unseen. */
+.terminal-parked {
+  position: fixed;
+  top: 0;
+  left: 0;
+  overflow: hidden;
+  visibility: hidden;
+  pointer-events: none;
+}
+
+/* xterm's stylesheet makes this black, which shows in the strip under the last whole line. */
+.terminal-view .xterm .xterm-viewport {
+  background-color: var(--bg);
+}
+
+.browser-view,
+.browser-viewport {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+}
+
+.browser-view {
+  flex-direction: column;
+}
+
+.browser-viewport[data-page] {
+  position: relative;
+}
+
+body:not(:has(> .page)) .browser-viewport[data-page] {
+  anchor-name: --browser-page;
+}
+
+.browser-viewport > img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+.browser-bar {
+  gap: 2px;
+  padding-left: 6px;
+}
+
+/* Its right end at the side panel button's over it: as far in as any bar's last thing. */
+.browser-address {
+  flex: 1;
+  margin-left: 4px;
+}
+
+/*
+ * A chat tab's state (MainTabs: its dot; interrupted, the triangle), at its end, after its words and lines: the ×'s room, kept
+ * with or without one (the user's calls, Dec 24: "tab dot/x button should be same size, so we have placeholder for status
+ * dot/xbutton, but never replace what should be "blank" with "darkish dot""; Dec 26, again), its icon in its middle as the × is
+ * in its own, which takes its place as the tab's pointed at; 2 after its words, 4 from the tab's end (the ×'s: .main-tab-end). So
+ * a tab never changes width as its state comes and goes, and its words are never under its ×.
+ */
+.tab-mark {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  margin-left: 2px;
+}
+
+.main-tab:has(> .tab-mark) {
+  padding-right: 4px;
+}
+
+/* A background agent or command's page (docs/design.md, A run): a status icon and elapsed time, as in the list. */
+.run-head {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  height: var(--control-md);
+  padding: 0 var(--inset-row);
+}
+
+/*
+ * The column's Background tab (docs/design.md, Running), as a board is (Kanban): Running now, then Past, each a group, its
+ * heading a row (.kanban-heading: name, count, caret) and its rows under it, every row 36 tall, touching (the user's
+ * call, Dec 17: no cards, no gaps, no bubble on a count). A row a level in from its heading (the user's call, Dec 17:
+ * "these runs should be tabbed out"): its kind's icon 12 past its heading's name, as a board's rows are (styles.css --row-in), then its
+ * words; a command's preview in --font-mono, how long or how long ago, and Stop while it goes.
+ * One clicked: its page, under a bar of its own (Background › its name).
+ */
+.running-page > .messages-inner {
+  gap: 0;
+}
+
+/* The arrow over it, as over a board's row (the user's call, Dec 17); its Stop, a button in it, the hand, as a board row's buttons
+   have it. Its kind's icon a level in from its heading's name. */
+.list-item.running-row {
+  height: 36px;
+  padding: 0 var(--board-in) 0 var(--row-in);
+  border-radius: 0;
+}
+
+.running-row .running-stop {
+  cursor: pointer;
+}
+
+/* Its name cut short where the row runs out of room, so when keeps its place, in line with the rows under it. */
+.running-row > .label {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 60%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.running-row > svg,
+.running-kind {
+  display: flex;
+  flex: none;
+}
+
+.running-kind {
+  color: var(--muted);
+}
+
+.running-row > .list-time {
+  margin-left: auto;
+}
+
+/* Its Stop: at its right, as far in as from its top and bottom (36: 5, its line's 1 and 4). */
+.running-row > .running-stop {
+  margin-right: -4px;
+}
+
+.running-item {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+
+/* Just the program in the list and the crumb. Its full command wraps in a popover, scrolling independently of Copy. */
+.running-preview,
+.running-command > .pill-label {
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+}
+
+.running-command > .pill-label {
+  color: var(--text);
+}
+
+.running-command-menu {
+  display: flex;
+  gap: 4px;
+  max-height: min(420px, var(--radix-popover-content-available-height));
+}
+
+.running-command-menu > .code {
+  flex: 1;
+  min-width: 0;
+  overflow-y: auto;
+}
+
+/*
+ * A background command's page: its line, where a run's is (8 down, 16 in), then its terminal, 4 under it, in a box of its own
+ * (on --bubble, --radius-md, its words 8 by 12 in), as tall as what it shows (14 rows at most, past which it scrolls).
+ */
+.command-run {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  padding: 8px var(--inset) var(--inset);
+}
+
+.run-terminal {
+  display: flex;
+  flex: none;
+  margin-top: 4px;
+  padding: 8px 0 8px 12px;
+  overflow: hidden;
+  border-radius: var(--radius-md);
+  background: var(--bubble);
+}
+
+.run-terminal-screen {
+  flex: 1;
+  min-width: 0;
+}
+
+.run-terminal .xterm .xterm-viewport {
+  background-color: var(--bubble);
+}
+
+.run-state[data-ok="true"] {
+  color: var(--added);
+}
+
+.run-state[data-ok="false"] {
+  color: var(--removed);
+}
+
+/* What triggers a session or a PR bot (TriggerButton), right after its name, before its fold arrow: a button too, in --faint. */
+.trigger-mark {
+  flex: none;
+  margin-left: -4px;
+  color: var(--faint);
+}
+
+/* A teammate's, not yours to change: as big as the button, nothing to click. */
+.trigger-sign {
+  display: grid;
+  place-items: center;
+  width: var(--control-sm);
+  height: var(--control-sm);
+}
+
+/* The task box's trigger, once it has one: its icon, its picker and what takes it off, together. */
+.box-trigger {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+  color: var(--muted);
+}
+
+/*
+ * Which pull requests (PrRule.tsx), a menu's fields as a schedule's are (ui.css .fields): what happens to one, a checkbox each with its
+ * words, 16 apart; its files' globs and what they do, under how they're taken.
+ */
+.pr-rule-events {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+}
+
+.pr-rule-event {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: var(--control-sm);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.pr-rule-event > .checkbox {
+  margin-top: 0;
+}
+
+.pr-rule-files {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+/*
+ * A session's triggers (TriggerList.tsx), in their menu, 344 wide whatever's in it. A row each, a menu's entry of two lines: its kind's
+ * icon, level with its first; when it runs, its caret right after; under that, --muted --text-sm, when it next runs or on what, in whole
+ * words, on as many lines as they take. Its Remove over its end; its fields under it, open, from where its words start. Then, after a
+ * line, what adds one: two buttons (outlined, 28 tall, as a button is), side by side; and what's coming, --faint.
+ */
+/*
+ * Its menu's as wide whether or not it's long enough to scroll: the scrollbar's room comes out of the list, never added to the menu.
+ * And a little taller than a menu of entries gets (460, where there's room): two triggers and a rule with all its options open fit.
+ */
+.menu[data-radix-menu-content]:has(> div > .trigger-list) {
+  width: 354px;
+  max-height: min(460px, var(--radix-dropdown-menu-content-available-height, var(--radix-context-menu-content-available-height, 100vh)));
+}
+
+.trigger-head {
+  position: relative;
+}
+
+.menu-item.trigger-row {
+  align-items: flex-start;
+  height: auto;
+  padding: 5px calc(var(--control-sm) + 8px) 5px var(--inset-row);
+  white-space: normal;
+}
+
+.trigger-row > svg {
+  margin-top: 3px;
+}
+
+.trigger-words {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.trigger-name {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  line-height: var(--leading-md);
+}
+
+.trigger-about {
+  color: var(--muted);
+  font-size: var(--text-sm);
+  line-height: var(--leading-sm);
+}
+
+/* There while its row's pointed at, the keys are in its trigger, or it's open. */
+.trigger-remove {
+  position: absolute;
+  top: 3px;
+  right: 4px;
+  visibility: hidden;
+}
+
+.trigger-head:is(:hover, :focus-within) > .trigger-remove,
+.trigger[data-open] .trigger-remove {
+  visibility: visible;
+}
+
+.trigger-fields > .fields {
+  width: auto;
+  padding-left: calc(var(--inset-row) + 22px);
+}
+
+.trigger-add {
+  display: flex;
+  gap: 8px;
+  padding: 4px var(--inset-row);
+}
+
+.trigger-add > .menu-item {
+  flex: 1;
+  justify-content: center;
+  gap: 6px;
+  height: var(--control-md);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+
+.trigger-add > .menu-item > .label {
+  flex: none;
+}
+
+.trigger-what,
+.trigger-note {
+  margin: 0;
+  padding: 4px var(--inset-row);
+  font-size: var(--text-sm);
+  line-height: var(--leading-sm);
+}
+
+.trigger-what {
+  color: var(--muted);
+}
+
+.trigger-note {
+  color: var(--faint);
+}

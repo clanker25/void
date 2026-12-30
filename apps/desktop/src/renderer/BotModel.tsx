@@ -1,0 +1,61 @@
+import { useQuery } from "@tanstack/react-query";
+import { Play } from "lucide-react";
+import type { Effort, RepoReviewer } from "../shared/types";
+import { api } from "./api";
+import { ModelPicker } from "./ModelPicker";
+import { PrRulePill } from "./PrRule";
+import { setReviewerRule, setReviewerSettings, useAiSettings } from "./queries";
+import { Dropdown, type MenuEntry } from "./RightClickMenu";
+import { BotIcon } from "./ui/BotIcon";
+import { showError } from "./ui/ErrorPopups";
+
+/** Which pull requests it reviews, first at the foot of its Instructions tab, its robot before it (docs/design.md, PR bots). */
+export const BotTrigger = ({ bot }: { bot: RepoReviewer }) => <PrRulePill align="start" icon={<BotIcon color={undefined} size={14} />} rule={bot.rule} projectId={bot.projectId} onChange={(rule) => setReviewerRule(bot.id, rule)} />;
+
+/**
+ * Run, at its title bar's right (the user's call, Dec 26: "can also manually trigger if really want"): a menu of its project's open pull
+ * requests, anyone's; one picked, reviewed now, its Runs shown (`onRun`). Off till it says what to check.
+ */
+export function RunBot({ bot, onRun }: { bot: RepoReviewer; onRun: () => void }) {
+  // Asked of GitHub only as its menu opens.
+  const { data, isError, refetch } = useQuery({ queryKey: ["open-prs", bot.projectId], queryFn: () => api.openPullRequests(bot.projectId), enabled: false });
+  const none = isError ? "Couldn’t reach GitHub" : "No open pull requests";
+  const run = (number: number) => {
+    onRun();
+    api.runPrBot(bot.id, number).catch((err: unknown) => showError("Couldn’t run the PR bot", err));
+  };
+  const entries: MenuEntry[] = data?.length ? data.map(({ number, title, url }) => ({ id: url, label: `#${number} ${title}`, run: () => run(number) })) : [{ empty: data || isError ? none : "Loading…" }];
+  return (
+    <Dropdown
+      align="end"
+      entries={entries}
+      disabled={!bot.instructions.trim()}
+      onOpenChange={(open) => open && void refetch()}
+      trigger={
+        <button type="button" className="button small run-bot">
+          <Play size={14} fill="currentColor" />
+          Run
+        </button>
+      }
+    />
+  );
+}
+
+/**
+ * A bot's model, at the foot of its Instructions tab, in its note (the user's call, Dec 18: "at the bottom near the description
+ * only on the instructions page"): the model picker every box has, the model its reviews reply with, and that model's effort
+ * and fast mode, saved as they're picked (a model picked, its own effort and fast mode). A bot is made with your default chat
+ * model (the box's); one made before bots had their own replies with your default too, and says so.
+ */
+export function BotModel({ bot, onOpenSettings }: { bot: RepoReviewer; onOpenSettings: () => void }) {
+  const ai = useAiSettings();
+  const model = bot.model ?? ai?.model;
+  const save = (tuning: { effort?: Effort | undefined; fast?: boolean | undefined }) => model && setReviewerSettings(bot.id, { model, ...tuning });
+  const chat = {
+    effort: bot.effort,
+    fast: bot.fast === true,
+    onEffort: (effort: Effort) => save({ effort, fast: bot.fast }),
+    onFast: (fast: boolean) => save({ effort: bot.effort, fast }),
+  };
+  return <ModelPicker value={bot.model} chat={chat} onChange={(next) => setReviewerSettings(bot.id, { model: next })} onOpenSettings={onOpenSettings} />;
+}

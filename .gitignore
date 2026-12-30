@@ -1,0 +1,29 @@
+node_modules/
+dist/
+*.tsbuildinfo
+__pycache__/
+*.egg-info/
+.DS_Store
+*.log
+
+# Claude Code creates worktrees here in the main checkout
+.claude/worktrees/
+
+# The packaged desktop app (pnpm --filter @void/desktop dist)
+apps/desktop/release/
+apps/desktop/claude-code/
+apps/desktop/codex/
+# Next.js
+.next/
+next-env.d.ts
+.vercel/
+# What next dev writes for coding agents, each run
+apps/site/AGENTS.md
+
+# Local secrets
+.env
+.env.*
+!.env.example
+
+# Screenshots of the app, taken to look it over
+preview/

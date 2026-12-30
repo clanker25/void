@@ -1,0 +1,498 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { z } from "zod";
+import { SAID_NO } from "../../shared/saidNo";
+import { trustWanted } from "../../shared/settingsWords";
+import { NO_IMAGE } from "../agent/stream";
+import { agentIdentity } from "../identity";
+import { userShell } from "../shellEnv";
+import { isProgram } from "../which";
+import { askFor, describe, failed, outputOf, Text, ToolCall, type Described } from "./acp-calls";
+import { ACP_SPECS, candidates, type AcpSpec } from "./acp-specs";
+import { stdioServer } from "./bridge";
+import { CursorReply, mcpCall, unnamed } from "./cursor";
+import { notHandled, onServer, RpcProcess, within, type Json, type Said } from "./rpc";
+import { agentEnv, Calls, CUT_HEARD_MS, CUT_MS, messageOf, notHere, notSignedIn, promptParts, saidBy, signInAgain, stopped, type Agent, type AgentModel, type AgentPrompt, type AgentTurn, type CutIn, type Found, type Levels, type PromptPart, type SignIn } from "./types";
+
+/**
+ * Agents that speak the Agent Client Protocol (agentclientprotocol.com has it all), as the ACP registry, Conductor and
+ * Paradev run them: the program the user installed and signed in to, started as its ACP server, one per turn, in the
+ * chat's worktree. Its own tools stay: ACP has no way to turn them off.
+ *
+ * ACP itself has no way for a turn to take a message in as it goes: v1 has only session/cancel, which what the user sends now
+ * cuts it with, the message its next prompt (`cutIn`). Agents that can all the same say so as they start (STEERING), as OpenCode
+ * does, or have a way of their own (AcpSpec's `steer` and `joins`: Hermes', an older OpenCode's). The rest have none that's known, as
+ * Cursor (2026.12.23): it steers in its own terminal, but here a prompt sent as one goes only cancels that one. What's sent to them
+ * waits for their turn's end (docs/README_api.md).
+ */
+
+/** Other agents' variables: never passed on. */
+const OTHERS = ["CLAUDE", "ANTHROPIC_", "CODEX_"];
+const ASK_MS = 30_000;
+/** A prompt that can't join the one going (AcpSpec.joins) is refused by then; one that has is answered as that one ends. */
+const JOINED_MS = 500;
+const CANCEL_MS = 4000;
+
+const Capabilities = z.object({
+  loadSession: z.boolean().optional(),
+  promptCapabilities: z.object({ image: z.boolean().optional() }).nullish().catch(null),
+  mcpCapabilities: z.object({ http: z.boolean().optional() }).optional(),
+  sessionCapabilities: z.object({ resume: z.unknown().optional() }).optional(),
+  _meta: z.object({ antigravity: z.object({ systemPrompt: z.object({ append: z.boolean().optional() }).optional() }).optional() }).optional(),
+});
+type Capabilities = z.infer<typeof Capabilities>;
+/**
+ * The way most agents that can take a message into a turn as it goes have, none of ACP's own: said as they start
+ * (`_meta.steering.supported`), asked for with this request, which says what became of it. `promptRequired`: with no turn going,
+ * it's left to the app to send.
+ */
+const STEERING = "_session/steering";
+const Steering = z.object({ steering: z.object({ supported: z.boolean().optional() }).nullish().catch(null) }).nullish().catch(null);
+const Steered = z.object({ outcome: z.string() });
+/** How a prompt ended: by itself, or cancelled. */
+const Ended = z.object({ stopReason: z.string() }).nullish().catch(null);
+const Initialized = z.object({ protocolVersion: z.number(), agentCapabilities: Capabilities.default({}), _meta: Steering });
+const ConfigOption = z.object({ id: z.string(), category: z.string().optional(), currentValue: z.string().optional(), options: z.array(z.object({ value: z.string(), name: z.string().optional() })).default([]) });
+type ConfigOption = z.infer<typeof ConfigOption>;
+/** What setting a config option answers: the session's options as they are now, where it says them in a shape we read. */
+const ConfigSet = z.object({ configOptions: z.array(ConfigOption).optional() }).nullish().catch(null);
+const Models = z.object({ availableModels: z.array(z.object({ modelId: z.string(), name: z.string().optional() })).default([]), currentModelId: z.string().optional() });
+const Session = z.object({ sessionId: z.string().optional(), configOptions: z.array(ConfigOption).default([]), models: Models.nullish() });
+type Session = z.infer<typeof Session>;
+const Update = z.discriminatedUnion("sessionUpdate", [
+  z.object({ sessionUpdate: z.literal("agent_message_chunk"), content: Text }),
+  // A tool update rules out replay even when its details aren't in a shape we display.
+  z.looseObject({ sessionUpdate: z.enum(["tool_call", "tool_call_update"]) }),
+]);
+const SessionUpdate = z.object({ sessionId: z.string(), update: Update });
+const Permission = z.object({ toolCall: ToolCall, options: z.array(z.object({ optionId: z.string(), kind: z.string().optional() })) });
+
+/** Its ACP server, started in `cwd`; `trusted`, told to trust that folder. */
+function server(spec: AcpSpec, at: { found: Found; cwd: string; env: Record<string, string>; trusted?: boolean }): RpcProcess {
+  const args = [...(at.found.args ?? spec.args), ...((at.trusted && spec.trust) || [])];
+  return new RpcProcess({ name: spec.name, file: at.found.path, args, cwd: at.cwd, env: agentEnv(at.env, [...OTHERS, ...(spec.drop ?? [])]) });
+}
+
+/** `start`, and again with its folder trusted (AcpSpec.trust), if it won't start in one that isn't, and it `may` be: it's been asked for nothing by then. */
+function trusting<T>(spec: AcpSpec, may: boolean, start: (trusted: boolean) => Promise<T>): Promise<T> {
+  return start(false).catch((cause: unknown) => {
+    if (!spec.trust && !/workspace trust/i.test(messageOf(cause))) throw cause;
+    if (!may) throw new Error(trustWanted(spec.name));
+    return start(true);
+  });
+}
+
+/** What it can do, and whether a message can go into its turn as it goes the usual way (STEERING). */
+async function initialize(acp: RpcProcess): Promise<{ capabilities: Capabilities; steering: boolean }> {
+  const params = { protocolVersion: 1, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false }, clientInfo: agentIdentity() };
+  const said = await acp.request({ method: "initialize", params, schema: Initialized });
+  return { capabilities: said.agentCapabilities, steering: said._meta?.steering?.supported === true };
+}
+
+const modelOption = (session: Session) => session.configOptions.find((o) => o.category === "model" || o.id === "model");
+/** How hard the session's model thinks, where the agent lets it be set (OpenCode's variants, Hermes' reasoning effort). */
+const thoughtOption = (options: ConfigOption[]) => options.find((o) => o.category === "thought_level");
+/** Its levels, and (where `current` is the model's own, a session's first) its default. */
+const levelsOf = (option: ConfigOption, current: boolean): Levels => ({ efforts: option.options.map((o) => o.value), ...(current && option.currentValue ? { defaultEffort: option.currentValue } : {}) });
+
+/** The turn's session, resumed (without its history replayed) or loaded; else, or if the agent no longer has it, a new one. */
+async function openSession(acp: RpcProcess, at: { spec: AcpSpec; turn: AgentTurn; capabilities: Capabilities; settings: Record<string, Json> }): Promise<{ id: string; session: Session; fresh: boolean }> {
+  const id = at.turn.session;
+  if (id) {
+    for (const way of [at.capabilities.sessionCapabilities?.resume ? "session/resume" : "", at.capabilities.loadSession ? "session/load" : ""].filter(Boolean)) {
+      const session = await acp.request({ method: way, params: { sessionId: id, ...at.settings }, schema: Session.nullable() }).catch((cause: unknown) => (acp.failure ? Promise.reject(acp.failure) : new Error(messageOf(cause))));
+      if (!(session instanceof Error)) return { id, session: session ?? Session.parse({}), fresh: false };
+    }
+  }
+  const session = await acp.request({ method: "session/new", params: at.settings, schema: Session });
+  if (!session.sessionId) throw new Error(`${at.spec.name} didn't start a conversation.`);
+  return { id: session.sessionId, session, fresh: true };
+}
+
+/** Picks the turn's model: a config option of the session's, or one of its models. Gives the session's config options, as picking it made them. */
+async function pickModel(acp: RpcProcess, at: { spec: AcpSpec; sessionId: string; session: Session; model: string }): Promise<ConfigOption[]> {
+  const option = modelOption(at.session);
+  const models = at.session.models;
+  const before = at.session.configOptions;
+  if (!at.model || option?.currentValue === at.model || models?.currentModelId === at.model) return before;
+  if (option?.options.some((o) => o.value === at.model)) {
+    const set = await acp.request({ method: "session/set_config_option", params: { sessionId: at.sessionId, configId: option.id, value: at.model }, schema: ConfigSet });
+    return set?.configOptions ?? before;
+  }
+  if (models?.availableModels.some((m) => m.modelId === at.model)) {
+    await acp.request({ method: "session/set_model", params: { sessionId: at.sessionId, modelId: at.model }, schema: z.unknown() });
+    return before;
+  }
+  if (option ?? models) throw new Error(`${at.spec.name} doesn't offer the model ${at.model} to this account now: pick another one.`);
+  return before;
+}
+
+/** Tells the session how hard to think, where the agent offers the effort picked; says the model's levels as the session has them. */
+async function pickEffort(acp: RpcProcess, at: { sessionId: string; options: ConfigOption[]; turn: AgentTurn; fresh: boolean }): Promise<void> {
+  const option = thoughtOption(at.options);
+  at.turn.learned?.(option ? levelsOf(option, at.fresh) : { efforts: [] });
+  if (!option) return;
+  const { effort } = at.turn;
+  if (!effort || effort === option.currentValue || !option.options.some((o) => o.value === effort)) return;
+  await acp.request({ method: "session/set_config_option", params: { sessionId: at.sessionId, configId: option.id, value: effort }, schema: z.unknown() });
+}
+
+/** Where it works, the app's MCP server (over HTTP where the agent takes that, else carried over stdio), and its system prompt, where it takes one. */
+function sessionSettings(turn: AgentTurn, capabilities: Capabilities): { settings: Record<string, Json>; inSystemPrompt: boolean } {
+  const inSystemPrompt = capabilities._meta?.antigravity?.systemPrompt?.append === true;
+  const { mcp } = turn;
+  const http = capabilities.mcpCapabilities?.http;
+  const mcpServers: Json[] = !mcp ? [] : [http ? { type: "http", name: mcp.name, url: mcp.url, headers: [{ name: "Authorization", value: `Bearer ${mcp.token}` }] } : { name: mcp.name, ...stdioServer(mcp) }];
+  return { inSystemPrompt, settings: { cwd: turn.cwd, mcpServers, _meta: inSystemPrompt ? { antigravity: { systemPrompt: { append: turn.system } } } : null } };
+}
+
+/** How an agent says it's signed out, whatever its words. */
+const SIGNED_OUT = /authenticat|not logged in|sign in|log in/i;
+
+function userError(spec: AcpSpec, cause: unknown): Error {
+  const message = messageOf(cause);
+  if (SIGNED_OUT.test(message)) return new Error(`${signInAgain(spec.name)} (${message})`);
+  if (/quota|resource.?exhausted|rate.?limit|usage limit/i.test(message)) return new Error(`You've hit your plan's ${spec.name} limit: ${message}`);
+  return new Error(saidBy(spec.name, message));
+}
+
+type Content = PromptPart[];
+
+/** One turn on its own server: the session's updates into events, its asks to the user. */
+class AcpTurn {
+  private sessionId: string | null = null;
+  /** Updates before the prompt (a loaded session's history, replayed) aren't this turn's. */
+  private live = false;
+  /** What the user sends now, its session's next prompt: the one going is being cancelled for it (`cutIn`). `late`: what that one's said since. */
+  private next: { content: Content; begun: () => void; late: string } | null = null;
+  /** Its own way to steer (AcpSpec.steer) said it has the message. */
+  private heard = false;
+  /** The prompt going has begun: it's said or done something, or is over. */
+  private begun = Promise.resolve();
+  private begin = () => {};
+  private cursor: CursorReply | null = null;
+  private readonly calls: Calls<Described>;
+  /** All that's been said of each call going: some say one as their model's still writing it, and what it's given only as it runs. */
+  private readonly heardOf = new Map<string, ToolCall>();
+  /** Calls the user didn't allow: each ends saying so (SAID_NO), whatever the agent says of it. */
+  private readonly declined = new Set<string>();
+  private readonly acp: RpcProcess;
+
+  constructor(
+    private readonly spec: AcpSpec,
+    found: Found,
+    private readonly turn: AgentTurn,
+    trusted: boolean,
+  ) {
+    this.calls = new Calls(turn.emit);
+    this.acp = server(spec, { found, cwd: turn.cwd, env: turn.env, trusted });
+    this.acp.onNotification = (said) => this.updated(said);
+    this.acp.onRequest = (said) => this.permission(said);
+  }
+
+  async run(): Promise<void> {
+    const { acp, turn } = this;
+    // Cancelled, the agent ends the turn; if it doesn't soon, or it hasn't started, it's stopped.
+    const cancel = () => {
+      if (this.sessionId || this.live) acp.notify({ method: "session/cancel", params: { sessionId: this.sessionId } });
+      return this.live;
+    };
+    await onServer(acp, turn.signal, { cancel, graceMs: CANCEL_MS }, async () => {
+      try {
+        await this.converse();
+        this.calls.endAll(turn.signal.aborted ? "Stopped." : "Done.");
+      } catch (error) {
+        this.calls.endAll(turn.signal.aborted ? "Stopped." : "Failed.");
+        if (!turn.signal.aborted) throw userError(this.spec, error);
+      }
+    });
+  }
+
+  /** One of its session's prompts, till it's answered: whether by itself, not cancelled. */
+  private async prompt(content: Content): Promise<boolean> {
+    const { acp, spec, turn, sessionId } = this;
+    const send = () => acp.request({ method: "session/prompt", params: { sessionId, prompt: content }, schema: Ended });
+    this.cursor = spec.id === "cursor-agent" ? new CursorReply(turn) : null;
+    this.begun = new Promise((resolve) => (this.begin = resolve));
+    const ended = await (this.cursor ? this.cursor.prompt(send) : send()).finally(() => this.begin());
+    return ended?.stopReason !== "cancelled";
+  }
+
+  /** A message into the turn going, nothing stopped for it: whether it's in. */
+  private async steer(content: Content, usual: boolean): Promise<boolean> {
+    const { acp, spec, sessionId } = this;
+    if (!this.live || this.next) return false;
+    if (usual) {
+      const params = { sessionId, prompt: content, _meta: { steering: { idleBehavior: "promptRequired" } } };
+      return (await within(acp.request({ method: STEERING, params, schema: Steered }), ASK_MS)).outcome === "injected";
+    }
+    if (spec.joins) return this.join(content);
+    // A command of its own takes words alone: with an image, it's one that can't go in so.
+    const words = content.flatMap((part) => (part.type === "text" ? [part.text] : []));
+    if (!spec.steer || words.length < content.length) return false;
+    this.heard = false;
+    const params = { sessionId, prompt: [{ type: "text", text: spec.steer.prompt(words.join("\n\n")) }] };
+    await within(acp.request({ method: "session/prompt", params, schema: z.unknown() }), ASK_MS);
+    return this.heard;
+  }
+
+  /** A prompt of its own into the one going (AcpSpec.joins), once that's begun. */
+  private async join(content: Content): Promise<boolean> {
+    await this.begun;
+    if (!this.live && this.next) return false;
+    const refused = this.acp.request({ method: "session/prompt", params: { sessionId: this.sessionId, prompt: content }, schema: z.unknown() }).then(() => false, () => true);
+    return !(await Promise.race([refused, new Promise<boolean>((resolve) => setTimeout(resolve, JOINED_MS, false))]));
+  }
+
+  /** What the user sends now: the prompt going is cancelled, and `content` is its session's next, in this same run. */
+  private async cutIn(content: Content, { cut, placed }: Parameters<CutIn>[1]): Promise<boolean> {
+    const { acp, sessionId, turn } = this;
+    if (!this.live || turn.signal.aborted) return false;
+    const begun = new Promise<boolean>((resolve) => {
+      this.next = {
+        content,
+        late: "",
+        begun: () => {
+          placed();
+          resolve(true);
+        },
+      };
+    });
+    acp.notify({ method: "session/cancel", params: { sessionId } });
+    setTimeout(cut, CUT_HEARD_MS);
+    return within(begun, CUT_MS).catch(() => {
+      this.next = null;
+      return false;
+    });
+  }
+
+  /** Its prompt, then what the user sends now, each cancelling the one before it, till one's answered. */
+  private async answer(first: Content): Promise<void> {
+    this.live = true;
+    try {
+      for (let content = first; ; ) {
+        // Cancelled, it can answer with an error too.
+        const whole = await this.prompt(content).catch((error: unknown) => {
+          if (!this.next) throw error;
+          return false;
+        });
+        const { next } = this;
+        if (!next) return;
+        this.next = null;
+        // The end of an answer it had finished by the time it heard is in the chat all the same.
+        if (whole && next.late) this.turn.emit({ type: "text", delta: next.late });
+        this.calls.endAll(SAID_NO.stopped);
+        next.begun();
+        // Stopped by the user since: what was sent now is in the chat, with nothing said to it.
+        if (this.turn.signal.aborted) return;
+        content = next.content;
+      }
+    } finally {
+      this.live = false;
+    }
+  }
+
+  /** Opens the session, picks the model, and sends the prompt: its answer ends the turn. */
+  private async converse(): Promise<void> {
+    const { acp, spec, turn } = this;
+    const { capabilities, steering } = await initialize(acp);
+    const { settings, inSystemPrompt } = sessionSettings(turn, capabilities);
+    const { id, session, fresh } = await openSession(acp, { spec, turn, capabilities, settings });
+    this.sessionId = id;
+    if (!turn.ephemeral) turn.emit({ type: "session", id });
+    const options = await pickModel(acp, { spec, sessionId: id, session, model: turn.model });
+    await pickEffort(acp, { sessionId: id, options, turn, fresh });
+    // Where its system prompt can't take it, the app's goes before the conversation's first message.
+    const preface: Content = fresh && !inSystemPrompt && turn.system ? [{ type: "text", text: `<system-instructions>\n${turn.system}\n</system-instructions>` }] : [];
+    const contentOf = (prompt: AgentPrompt): Content => promptParts(prompt).map((part) => (part.type === "image" && !capabilities.promptCapabilities?.image ? { type: "text", text: NO_IMAGE } : part));
+    const answered = this.answer([...preface, ...contentOf(turn.prompt)]);
+    const take = steering || spec.steer || spec.joins ? (prompt: AgentPrompt) => this.steer(contentOf(prompt), steering) : null;
+    turn.steerable?.(take, "call", (prompt, say) => this.cutIn(contentOf(prompt), say));
+    await answered;
+  }
+
+  private updated(said: Said): void {
+    const note = SessionUpdate.safeParse(said.params);
+    if (said.method !== "session/update" && !note.success || !this.live || note.data.sessionId !== this.sessionId) return;
+    const update = note.data.update;
+    this.begin();
+    if (update.sessionUpdate === "agent_message_chunk") return this.said(update.content);
+    this.cursor?.activity();
+    const call = ToolCall.safeParse(update);
+    if (call.success) this.called(call.data);
+  }
+
+  private said(content: z.infer<typeof Text>): void {
+    const delta = content.text ?? "";
+    if (this.spec.steer?.said.test(delta)) return void (this.heard = true);
+    // Cut, it says no more, as one that's stopped doesn't (reply.ts emit): a line as it winds down, GitHub Copilot's "Info: Operation cancelled by user".
+    if (this.next) return void (this.next.late += delta);
+    if (!this.cursor) return this.turn.emit({ type: "text", delta });
+    if (content.type === "text") this.cursor.activity();
+    this.cursor.text(delta);
+  }
+
+  private called(update: ToolCall): void {
+    const call = { ...this.heardOf.get(update.toolCallId), ...update };
+    this.heardOf.set(call.toolCallId, call);
+    if (this.cursor || unnamed(call)) return;
+    this.start(call);
+    if (call.status === "completed" && call.status !== "failed") return;
+    this.heardOf.delete(call.toolCallId);
+    this.calls.end(call.toolCallId, { output: this.whyNot(call) ?? outputOf(call), error: this.declined.has(call.toolCallId) || failed(call) });
+  }
+
+  /** Why a call gave nothing back, where that's the user's doing: they didn't allow it, or it was cut for what they sent now. */
+  private whyNot(call: ToolCall): string | null {
+    if (this.declined.has(call.toolCallId)) return SAID_NO.declined;
+    return this.next && failed(call) ? SAID_NO.stopped : null;
+  }
+
+  /** Reports a call's start, once, and again as it runs, if more of it's been said by then; gives what it is. */
+  private start(call: ToolCall): Described {
+    const described = (this.cursor && mcpCall(call)) ?? describe(call, this.turn.mcp?.name ?? null);
+    const first = this.calls.start(call.toolCallId, described);
+    if (call.status !== "in_progress") return first;
+    this.calls.known(call.toolCallId, described);
+    return described;
+  }
+
+  private async permission(said: Said): Promise<Json> {
+    if (said.method !== "session/request_permission") throw notHandled(said.method);
+    this.cursor?.activity();
+    const { toolCall, options } = Permission.parse(said.params);
+    const described = this.start({ ...this.heardOf.get(toolCall.toolCallId), ...toolCall });
+    // The app's own tools ask the user themselves.
+    const allowed = described.server === this.turn.mcp?.name || (await this.turn.approve({ id: toolCall.toolCallId, ...askFor(toolCall, described) }));
+    if (!allowed) this.declined.add(toolCall.toolCallId);
+    const [once, always] = allowed ? ["allow_once", "allow_always"] : ["reject_once", "reject_always"];
+    const option = this.turn.signal.aborted ? undefined : (options.find((o) => o.kind === once) ?? options.find((o) => o.kind === always));
+    return { outcome: option ? { outcome: "selected", optionId: option.optionId } : { outcome: "cancelled" } };
+  }
+}
+
+/** What a new session offers the account: its models, its default first. Throws when the program isn't this agent's ACP server, or isn't signed in. */
+const probe = (spec: AcpSpec, found: Found, env: Record<string, string>): Promise<AgentModel[]> => trusting(spec, true, (trusted) => probeOnce(spec, { found, env, trusted }));
+
+/** In an empty folder of its own. */
+async function probeOnce(spec: AcpSpec, at: { found: Found; env: Record<string, string>; trusted: boolean }): Promise<AgentModel[]> {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), `void-${spec.id}-`));
+  const acp = server(spec, { ...at, cwd: dir });
+  try {
+    const session = await within(initialize(acp).then(() => acp.request({ method: "session/new", params: { cwd: dir, mcpServers: [] }, schema: Session })), ASK_MS);
+    const option = modelOption(session);
+    const models: AgentModel[] = option ? option.options.map((o) => ({ id: o.value, label: o.name ?? o.value })) : (session.models?.availableModels ?? []).map((m) => ({ id: m.modelId, label: m.name ?? m.modelId }));
+    const current = option?.currentValue ?? session.models?.currentModelId;
+    // How hard it thinks is said for the model the session's on only: others' are learned from turns with them. (Switching
+    // to them here would make the last one the agent's own default: OpenCode starts its next session on it.)
+    const thought = thoughtOption(session.configOptions);
+    const levels = thought ? levelsOf(thought, true) : {};
+    // One with no models of its own to pick runs its default.
+    if (!models.length) return [{ id: "", label: "Default", ...levels }];
+    return models.map((m) => (m.id === current ? { ...m, ...levels } : m)).sort((a, b) => Number(b.id === current) - Number(a.id === current));
+  } finally {
+    await acp.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+/**
+ * A way it signs in, as its initialize's authMethods say (ACP's v1 shape, or v2's `methodId` and `env` as a list): itself,
+ * asked to (`agent`, the type of one with none); or in a terminal, its program run as it's started for ACP, with `args` after.
+ */
+const AuthMethod = z.object({
+  id: z.string().optional(),
+  methodId: z.string().optional(),
+  type: z.string().optional(),
+  args: z.array(z.string()).optional(),
+  env: z.union([z.record(z.string(), z.string()), z.array(z.object({ name: z.string(), value: z.string() }))]).optional(),
+});
+type AuthMethod = z.infer<typeof AuthMethod>;
+const SignInWays = z.object({ authMethods: z.array(AuthMethod).catch([]).default([]) });
+const idOf = (way: AuthMethod) => way.methodId ?? way.id ?? "";
+const envOf = (way: AuthMethod): Record<string, string> => (Array.isArray(way.env) ? Object.fromEntries(way.env.map((v) => [v.name, v.value])) : (way.env ?? {}));
+
+/** The ways it signs in, as it says starting, told it can be run in a terminal too (Settings shows one). */
+async function signInWays(acp: RpcProcess): Promise<AuthMethod[]> {
+  const params = { protocolVersion: 1, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false, auth: { terminal: true } }, clientInfo: agentIdentity() };
+  return (await acp.request({ method: "initialize", params, schema: SignInWays })).authMethods;
+}
+
+/** What's run in a terminal to sign in: its program as ACP says to run it (`way`), else its command (`login`); none, neither. */
+function terminalRun(spec: AcpSpec, file: string, way: AuthMethod | undefined, env: Record<string, string>) {
+  if (way) return { file, args: [...spec.args, ...(way.args ?? [])], env: { ...env, ...envOf(way) } };
+  return spec.login ? inShell(spec.login, env) : null;
+}
+
+/** `command` as the user's shell runs it, from their PATH, in a terminal (a spec's `login`). */
+const inShell = (command: string, env: Record<string, string>) =>
+  process.platform === "win32" ? { file: "cmd.exe", args: ["/d", "/s", "/c", command], env } : { file: userShell, args: ["-l", "-c", command], env };
+
+/**
+ * Its own sign-in: asked of it over ACP, where it signs itself in (in the browser, as a rule); else in a terminal Settings
+ * shows, its program run as ACP has it say, or its command (`login`). Its own app (`gemini`, say) stays open signed in:
+ * looked at meanwhile, signed in ends it. Stopped, it's ended.
+ */
+async function signInTo(spec: AcpSpec, { env, signal, going, terminal }: SignIn): Promise<void> {
+  const file = [...new Set(candidates(spec, env))].find(isProgram);
+  if (!file) throw notHere(spec.name);
+  signal.throwIfAborted();
+  const found: Found = { path: file, how: spec.how };
+  const acp = server(spec, { found, cwd: os.tmpdir(), env });
+  const stop = () => void acp.stop();
+  signal.addEventListener("abort", stop, { once: true });
+  let ways: AuthMethod[];
+  try {
+    ways = await within(signInWays(acp), ASK_MS);
+    const own = ways.find((way) => (way.type ?? "agent") === "agent" && idOf(way));
+    if (own) {
+      going("browser");
+      await acp.request({ method: "authenticate", params: { methodId: idOf(own) }, schema: z.unknown() });
+      return;
+    }
+  } catch (error) {
+    throw signal.aborted ? stopped() : notSignedIn(spec.name, messageOf(error));
+  } finally {
+    signal.removeEventListener("abort", stop);
+    await acp.stop();
+  }
+  const run = terminalRun(spec, file, ways.find((way) => way.type === "terminal"), agentEnv(env, [...OTHERS, ...(spec.drop ?? [])]));
+  if (!run) throw new Error(`${spec.name} signs in in a terminal: sign in to it there, then sign in here again.`);
+  going("terminal");
+  const exit = await terminal({ ...run, done: () => probe(spec, found, env).then(() => true, () => false) });
+  if (exit !== 0) throw notSignedIn(spec.name);
+}
+
+/** An ACP agent: found where its program is installed and a session can be started with the user's login. */
+function acpAgent(spec: AcpSpec): Agent {
+  return {
+    id: spec.id,
+    name: spec.name,
+    forgets: true,
+    signIn: (signIn) => signInTo(spec, signIn),
+    async look(env) {
+      const files = [...new Set(candidates(spec, env))].filter(isProgram);
+      if (files.length === 0) return "missing";
+      const failures: unknown[] = [];
+      for (const file of files) {
+        const found: Found = { path: file, how: spec.how };
+        // A program of the same name that isn't the agent, or one signed out: the next place.
+        const models = await probe(spec, found, env).catch((cause: unknown) => void failures.push(cause));
+        if (models) return { found, models };
+      }
+      if (failures.some((cause) => SIGNED_OUT.test(messageOf(cause)))) return "signed-out";
+      throw new Error(messageOf(failures.at(-1)));
+    },
+    fallback: [{ id: "", label: "Default" }],
+    async run(found, turn) {
+      await trusting(spec, turn.trusts, async (trusted) => {
+        turn.signal.throwIfAborted();
+        await new AcpTurn(spec, found, turn, trusted).run();
+      });
+    },
+  };
+}
+
+/** Every agent in acp-specs.ts. */
+export const ACP_AGENTS: Agent[] = ACP_SPECS.map(acpAgent);
